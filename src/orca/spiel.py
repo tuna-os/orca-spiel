@@ -44,13 +44,84 @@ except Exception:
 from . import debug, guilabels, speechserver, systemd
 from .acss import ACSS
 from .speechserver import CapitalizationStyle, VoiceFamily
-from .ssml import SSML, SSMLCapabilities
+from .ssml import SSML
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from typing import ClassVar
 
     from . import input_event
+
+
+class _SSMLBuilder:
+    """Converts plain text to SSML, remembering where each character of the SSML came from.
+
+    Providers report word, sentence, and range events as character offsets into the text
+    they were given, markup included. The source offsets let us map those back to offsets
+    in the plain text, as Speech Dispatcher's index marks do.
+    """
+
+    _ESCAPES: ClassVar[dict[str, str]] = {"<": "&lt;", ">": "&gt;", "&": "&amp;"}
+
+    def __init__(self, text: str, features: int) -> None:
+        self._text = text
+        self._features = features
+        self._parts: list[str] = []
+        self._sources: list[int] = []
+
+    def _supports(self, feature: Any) -> bool:
+        return bool(self._features & feature)
+
+    def needs_markup(self) -> bool:
+        """Returns True if the text must be converted to SSML for this voice."""
+
+        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK)
+
+    def _append(self, string: str, source: int) -> None:
+        self._parts.append(string)
+        self._sources.extend([source] * len(string))
+
+    def _append_text(self, character: str, source: int) -> None:
+        self._append(self._ESCAPES.get(character, character), source)
+
+    def build(self) -> tuple[str, list[int]]:
+        """Returns the SSML and the source offset of each of its characters.
+
+        The list has one extra item, the length of the text, so that the exclusive end
+        offset of a range ending with the SSML also maps to a source offset.
+        """
+
+        text = self._text
+        word_ends = {}
+        if self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK):
+            word_ends = dict(SSML.get_word_offsets(text))
+
+        self._append("<speak>", 0)
+        for i, character in enumerate(text):
+            if i in word_ends:
+                self._append(f'<mark name="{i}:{word_ends[i]}"/>', i)
+            self._append_text(character, i)
+        self._append("</speak>", len(text))
+        self._sources.append(len(text))
+        return "".join(self._parts), self._sources
+
+    @staticmethod
+    def to_source_range(
+        offsets: list[int] | None,
+        start: int,
+        end: int,
+    ) -> tuple[int, int]:
+        """Maps a [start, end) range in the built SSML to a range in the source text."""
+
+        if offsets is None:
+            return start, end
+
+        last = len(offsets) - 1
+        start = max(0, min(start, last))
+        end = max(start, min(end, last))
+        source_start = offsets[start]
+        source_end = offsets[end - 1] + 1 if end > start else source_start
+        return source_start, max(source_start, min(source_end, offsets[last]))
 
 
 class SpeechServer(speechserver.SpeechServer):
@@ -352,6 +423,18 @@ class SpeechServer(speechserver.SpeechServer):
                 self.update_voices(provider.props.voices)
 
     def _create_utterance(self, text: str, acss: ACSS) -> Spiel.Utterance | None:
+        return self._create_utterance_with_offsets(text, acss)[0]
+
+    def _create_utterance_with_offsets(
+        self,
+        text: str,
+        acss: ACSS,
+    ) -> tuple[Spiel.Utterance | None, list[int] | None]:
+        """Returns the utterance for text and the source offset of each character in it.
+
+        The offsets are None when the utterance text is text itself.
+        """
+
         default = self._default_voice
         pitch = self._get_pitch(acss.get(ACSS.AVERAGE_PITCH, default.get(ACSS.AVERAGE_PITCH, 5.0)))
         rate = self._get_rate(acss.get(ACSS.RATE, default.get(ACSS.RATE, 50)))
@@ -361,16 +444,17 @@ class SpeechServer(speechserver.SpeechServer):
 
         if voice is None:
             debug.print_message(debug.LEVEL_WARNING, "No available voices", True)
-            return None
+            return None, None
 
-        # If the text is not pre-formatted SSML, and the voice supports it,
-        # convert the text to SSML with word offsets marked.
         is_ssml = text.startswith("<speak>") and text.endswith("</speak>")
-        if not is_ssml and voice.props.features & Spiel.VoiceFeature.EVENTS_SSML_MARK:
-            text = SSML.markup_text(text, SSMLCapabilities.MARK)
-            is_ssml = True
+        offsets = None
+        if not is_ssml:
+            builder = _SSMLBuilder(text, voice.props.features)
+            if builder.needs_markup():
+                text, offsets = builder.build()
+                is_ssml = True
 
-        return Spiel.Utterance(
+        utterance = Spiel.Utterance(
             text=text,
             pitch=pitch,
             rate=rate,
@@ -379,6 +463,7 @@ class SpeechServer(speechserver.SpeechServer):
             language=self._get_utterance_language(voice, family),
             is_ssml=is_ssml,
         )
+        return utterance, offsets
 
     def _speak_utterance(self, utterance: Any, acss: ACSS) -> None:
         if not utterance:
@@ -466,115 +551,93 @@ class SpeechServer(speechserver.SpeechServer):
 
         try:
             context, acss_data = next(utterance_iterator)
-            # Convert dict to ACSS if needed for compatibility with speech generation system
-            acss = ACSS(acss_data) if isinstance(acss_data, dict) else acss_data
         except StopIteration:
-            pass
-        else:
+            return
 
-            def _utterance_started(_speaker, utterance, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["STARTED:", utterance.props.text])
-                (callback, current_utterance, _) = sayall_data
-                if current_utterance == utterance:
-                    callback(context, speechserver.SayAllContext.PROGRESS)
+        # Convert dict to ACSS if needed for compatibility with speech generation system
+        acss = ACSS(acss_data) if isinstance(acss_data, dict) else acss_data
+        spiel_utterance, offsets = self._create_utterance_with_offsets(context.utterance, acss)
+        if not spiel_utterance or self._speaker is None:
+            return
 
-            def _utterance_finished(speaker, utterance, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["FINISHED:", utterance.props.text])
-                (callback, current_utterance, handlers) = sayall_data
-                if current_utterance == utterance:
-                    callback(context, speechserver.SayAllContext.PROGRESS)
-                    for handler in handlers:
-                        speaker.disconnect(handler)
-                    callback(context, speechserver.SayAllContext.COMPLETED)
-                    context.current_offset = context.end_offset
-                    context.current_end_offset = None
-                    self.say_all(utterance_iterator, callback)
+        handlers: list[int] = []
 
-            def _utterance_canceled(speaker, utterance, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["CANCELED:", utterance.props.text])
-                (callback, current_utterance, handlers) = sayall_data
-                if current_utterance == utterance:
-                    for handler in handlers:
-                        speaker.disconnect(handler)
-                    callback(context, speechserver.SayAllContext.INTERRUPTED)
+        def _disconnect(speaker: Any) -> None:
+            for handler in handlers:
+                speaker.disconnect(handler)
+            handlers.clear()
 
-            def _utterance_error(speaker, utterance, error, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["ERROR:", utterance.props.text])
-                debug.print_tokens(debug.LEVEL_WARNING, ["ERROR:", error])
-                (callback, current_utterance, handlers) = sayall_data
-                if current_utterance == utterance:
-                    for handler in handlers:
-                        speaker.disconnect(handler)
-                    callback(context, speechserver.SayAllContext.INTERRUPTED)
-
-            def _mark_reached(_speaker, utterance, name, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["MARK REACHED:", name])
-                (callback, current_utterance, _handlers) = sayall_data
-                if current_utterance == utterance:
-                    callback(context, speechserver.SayAllContext.PROGRESS)
-
-            def _range_started(_speaker, utterance, start, end, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["RANGE STARTED:", start, "-", end])
-                (callback, current_utterance, _handlers) = sayall_data
-                if current_utterance == utterance:
-                    # TODO: map start/end to current_offset/current_end_offset
-                    callback(context, speechserver.SayAllContext.PROGRESS)
-
-            def _word_started(_speaker, utterance, start, end, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["WORD STARTED:", start, "-", end])
-                (callback, current_utterance, _handlers) = sayall_data
-                if current_utterance == utterance:
-                    context.current_offset = start
-                    context.current_end_offset = end
-                    # TODO: map start/end to current_offset/current_end_offset
-                    callback(context, speechserver.SayAllContext.PROGRESS)
-
-            def _sentence_started(_speaker, _utterance, start, end, sayall_data):
-                debug.print_tokens(debug.LEVEL_INFO, ["SENTENCE STARTED:", start, "-", end])
-                (callback, current_utterance, _handlers) = sayall_data
-                if current_utterance == _utterance:
-                    # TODO: map start/end to current_offset/current_end_offset
-                    callback(context, speechserver.SayAllContext.PROGRESS)
-
-            spiel_utterance = self._create_utterance(context.utterance, acss)
-            if not spiel_utterance:
-                return
-
-            handlers = []
-            sayall_data = (progress_callback, spiel_utterance, handlers)
-            if self._speaker is not None:
-                handlers += [
-                    self._speaker.connect("utterance-started", _utterance_started, sayall_data),
-                    self._speaker.connect("utterance-finished", _utterance_finished, sayall_data),
-                    self._speaker.connect("utterance-canceled", _utterance_canceled, sayall_data),
-                    self._speaker.connect("utterance-error", _utterance_error, sayall_data),
-                ]
-
-            # Use the range-started signal for progress, if supported
-            if hasattr(spiel_utterance, "props") and hasattr(spiel_utterance.props, "voice"):
-                voice = spiel_utterance.props.voice
-                features = voice.props.features
+        def _report(start: int | None = None, end: int | None = None) -> None:
+            # Like Speech Dispatcher's index marks, offsets in the utterance are relative to
+            # where the utterance starts in the text being read.
+            if start is None:
+                context.current_offset = context.start_offset
+                context.current_end_offset = None
             else:
-                features = 0
-            if self._speaker is not None:
-                if features & Spiel.VoiceFeature.EVENTS_WORD:
-                    handlers.append(
-                        self._speaker.connect("word-started", _word_started, sayall_data),
-                    )
-                if features & Spiel.VoiceFeature.EVENTS_SENTENCE:
-                    handlers.append(
-                        self._speaker.connect("sentence-started", _sentence_started, sayall_data),
-                    )
-                if features & Spiel.VoiceFeature.EVENTS_RANGE:
-                    handlers.append(
-                        self._speaker.connect("range-started", _range_started, sayall_data),
-                    )
-                if features & Spiel.VoiceFeature.EVENTS_SSML_MARK:
-                    handlers.append(
-                        self._speaker.connect("mark-reached", _mark_reached, sayall_data),
-                    )
+                context.current_offset = context.start_offset + start
+                context.current_end_offset = context.start_offset + end if end is not None else None
+            progress_callback(context.copy(), speechserver.SayAllContext.PROGRESS)
 
-            self._speak_utterance(spiel_utterance, acss)
+        def _report_range(start: int, end: int) -> None:
+            source_start, source_end = _SSMLBuilder.to_source_range(offsets, start, end)
+            _report(source_start, source_end)
+
+        def _utterance_started(_speaker, utterance):
+            debug.print_tokens(debug.LEVEL_INFO, ["SPIEL: Say All started:", utterance.props.text])
+            if utterance == spiel_utterance:
+                _report()
+
+        def _utterance_finished(speaker, utterance):
+            debug.print_tokens(debug.LEVEL_INFO, ["SPIEL: Say All finished:", utterance.props.text])
+            if utterance == spiel_utterance:
+                _disconnect(speaker)
+                context.current_offset = context.end_offset
+                context.current_end_offset = None
+                progress_callback(context.copy(), speechserver.SayAllContext.COMPLETED)
+                self.say_all(utterance_iterator, progress_callback)
+
+        def _utterance_interrupted(speaker, utterance, *_args):
+            debug.print_tokens(debug.LEVEL_INFO, ["SPIEL: Say All stopped:", utterance.props.text])
+            if utterance == spiel_utterance:
+                _disconnect(speaker)
+                progress_callback(context.copy(), speechserver.SayAllContext.INTERRUPTED)
+
+        def _mark_reached(_speaker, utterance, name):
+            debug.print_tokens(debug.LEVEL_INFO, ["SPIEL: Say All mark reached:", name])
+            if utterance != spiel_utterance or not name:
+                return
+            start, _, end = name.partition(":")
+            try:
+                _report(int(start), int(end) if end else None)
+            except ValueError:
+                _report()
+
+        def _range_started(_speaker, utterance, start, end):
+            debug.print_tokens(debug.LEVEL_INFO, ["SPIEL: Say All range:", start, "-", end])
+            if utterance == spiel_utterance:
+                _report_range(start, end)
+
+        features = spiel_utterance.props.voice.props.features
+        signals: list[tuple[str, Callable[..., None]]] = [
+            ("utterance-started", _utterance_started),
+            ("utterance-finished", _utterance_finished),
+            ("utterance-canceled", _utterance_interrupted),
+            ("utterance-error", _utterance_interrupted),
+        ]
+
+        # Use the finest-grained progress the voice reports. Marks are words we numbered
+        # ourselves; word, sentence, and range events give offsets into the utterance text.
+        if features & Spiel.VoiceFeature.EVENTS_SSML_MARK:
+            signals.append(("mark-reached", _mark_reached))
+        elif features & Spiel.VoiceFeature.EVENTS_WORD:
+            signals.append(("word-started", _range_started))
+        elif features & Spiel.VoiceFeature.EVENTS_RANGE:
+            signals.append(("range-started", _range_started))
+        elif features & Spiel.VoiceFeature.EVENTS_SENTENCE:
+            signals.append(("sentence-started", _range_started))
+
+        handlers.extend(self._speaker.connect(name, handler) for name, handler in signals)
+        self._speak_utterance(spiel_utterance, acss)
 
     def _maybe_shutdown(self) -> bool:
         # If we're not the last speaker, don't shut down.

@@ -61,6 +61,33 @@ class Utterance:
         self.props = SimpleNamespace(**kwargs)
 
 
+class Speaker:
+    """Records utterances and lets tests emit libspiel's signals."""
+
+    def __init__(self) -> None:
+        self.spoken: list[Any] = []
+        self.handlers: dict[int, tuple[str, Any]] = {}
+        self._next_id = 1
+        self.cancel = Mock()
+
+    def connect(self, name: str, handler: Any, *args: Any) -> int:
+        handler_id = self._next_id
+        self._next_id += 1
+        self.handlers[handler_id] = (name, lambda *values: handler(*values, *args))
+        return handler_id
+
+    def disconnect(self, handler_id: int) -> None:
+        del self.handlers[handler_id]
+
+    def speak(self, utterance: Any) -> None:
+        self.spoken.append(utterance)
+
+    def emit(self, name: str, *args: Any) -> None:
+        for signal, handler in list(self.handlers.values()):
+            if signal == name:
+                handler(self, *args)
+
+
 def make_voice(
     name: str = "Adam",
     languages: tuple[str, ...] = ("en", "en-gb", "en-us", "fr"),
@@ -79,23 +106,33 @@ def make_voice(
 
 
 @pytest.fixture
-def spiel_server(test_context, monkeypatch):
-    """Returns a Spiel server whose speaker records what it is asked to speak."""
+def spiel_module(test_context, monkeypatch):
+    """Returns orca.spiel, using the stand-ins for libspiel even if it is installed."""
 
     i18n = Mock()
     i18n._ = lambda value: value
     i18n.C_ = lambda _context, value: value
     i18n.ngettext = lambda singular, plural, count: singular if count == 1 else plural
     test_context.patch_module("orca.orca_i18n", i18n)
-    from orca import speechserver, spiel
+    from orca import spiel
 
     fake_spiel = SimpleNamespace(VoiceFeature=VoiceFeature, Utterance=Utterance)
     monkeypatch.setattr(spiel, "Spiel", fake_spiel, raising=False)
     monkeypatch.setattr(spiel, "_SPIEL_AVAILABLE", True)
+    return spiel
+
+
+@pytest.fixture
+def spiel_server(spiel_module, monkeypatch):
+    """Returns a Spiel server whose speaker records what it is asked to speak."""
+
+    from orca import speechserver
+
+    spiel = spiel_module
 
     server = spiel.SpeechServer.__new__(spiel.SpeechServer)
     speechserver.SpeechServer.__init__(server, "org.example.Speech.Provider")
-    server._speaker = Mock()
+    server._speaker = Speaker()
     server._provider = SimpleNamespace(
         props=SimpleNamespace(
             name="Example",
@@ -114,7 +151,7 @@ def spiel_server(test_context, monkeypatch):
 def spoken(server) -> list[Any]:
     """Returns the utterances given to the speaker, oldest first."""
 
-    return [call.args[0] for call in server._speaker.speak.call_args_list]
+    return server._speaker.spoken
 
 
 @pytest.mark.unit
@@ -156,3 +193,95 @@ def test_utterance_language_uses_dialect_only_voice(spiel_server):
     )
     spiel_server.speak("Olá mundo", ACSS({ACSS.FAMILY: family}))
     assert spoken(spiel_server)[-1].props.language == "pt-br"
+
+
+def say_all(server, chunks: list[tuple[str, int]]) -> list[tuple[int, int, int | None]]:
+    """Starts Say All over chunks of (text, start offset); returns the progress reports."""
+
+    from orca.acss import ACSS
+    from orca.speechserver import SayAllContext
+
+    contexts = [SayAllContext(None, text, start, start + len(text)) for text, start in chunks]
+    reports: list[tuple[int, int, int | None]] = []
+
+    def callback(context: SayAllContext, progress_type: int) -> None:
+        reports.append((progress_type, context.current_offset, context.current_end_offset))
+
+    server.say_all(iter((context, ACSS({})) for context in contexts), callback)
+    return reports
+
+
+@pytest.mark.unit
+def test_say_all_word_events_report_document_offsets(spiel_server):
+    """Word events become offsets relative to where the utterance starts, like index marks."""
+
+    from orca.speechserver import SayAllContext
+
+    reports = say_all(spiel_server, [("Hello wide world", 100), ("Next one", 117)])
+    speaker = spiel_server._speaker
+    utterance = spoken(spiel_server)[0]
+    assert utterance.props.text == "Hello wide world"
+    speaker.emit("utterance-started", utterance)
+    speaker.emit("word-started", utterance, 6, 10)
+    speaker.emit("utterance-finished", utterance)
+    assert reports == [
+        (SayAllContext.PROGRESS, 100, None),
+        (SayAllContext.PROGRESS, 106, 110),
+        (SayAllContext.COMPLETED, 116, None),
+    ]
+
+    # The next chunk is spoken, and the first chunk's handlers are gone.
+    assert spoken(spiel_server)[1].props.text == "Next one"
+    speaker.emit("word-started", utterance, 0, 5)
+    assert len(reports) == 3
+    speaker.emit("word-started", spoken(spiel_server)[1], 5, 8)
+    assert reports[-1] == (SayAllContext.PROGRESS, 122, 125)
+
+
+@pytest.mark.unit
+def test_say_all_marks_report_document_offsets(spiel_server):
+    """Voices with SSML marks get our numbered words back, as Speech Dispatcher does."""
+
+    from orca.speechserver import SayAllContext
+
+    spiel_server._provider.props.voices = [
+        make_voice(features=VoiceFeature.EVENTS_SSML_MARK | VoiceFeature.EVENTS_WORD),
+    ]
+    reports = say_all(spiel_server, [("a < b", 10)])
+    utterance = spoken(spiel_server)[0]
+    assert utterance.props.is_ssml
+    assert utterance.props.text == (
+        '<speak><mark name="0:1"/>a <mark name="2:3"/>&lt; <mark name="4:5"/>b</speak>'
+    )
+    spiel_server._speaker.emit("mark-reached", utterance, "4:5")
+    assert reports == [(SayAllContext.PROGRESS, 14, 15)]
+
+
+@pytest.mark.unit
+def test_say_all_cancel_reports_interruption(spiel_server):
+    """Canceling stops Say All at the last reported word and disconnects from the speaker."""
+
+    from orca.speechserver import SayAllContext
+
+    reports = say_all(spiel_server, [("one two three", 0), ("four", 14)])
+    utterance = spoken(spiel_server)[0]
+    spiel_server._speaker.emit("word-started", utterance, 4, 7)
+    spiel_server._speaker.emit("utterance-canceled", utterance)
+    assert reports[-1] == (SayAllContext.INTERRUPTED, 4, 7)
+    assert not spiel_server._speaker.handlers
+    assert len(spoken(spiel_server)) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("ssml_range", "expected"),
+    [((7, 8), (0, 1)), ((9, 13), (2, 3)), ((14, 15), (4, 5)), ((14, 30), (4, 5))],
+)
+def test_ssml_offsets_map_back_to_text(spiel_module, ssml_range, expected):
+    """Ranges in SSML, including escaped characters, map back to the plain text."""
+
+    spiel = spiel_module
+    builder = spiel._SSMLBuilder("a < b", 0)
+    ssml, offsets = builder.build()
+    assert ssml == "<speak>a &lt; b</speak>"
+    assert spiel._SSMLBuilder.to_source_range(offsets, *ssml_range) == expected
