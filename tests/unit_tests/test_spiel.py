@@ -273,18 +273,20 @@ def test_say_all_cancel_reports_interruption(spiel_server):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("ssml_range", "expected"),
-    [((7, 8), (0, 1)), ((9, 13), (2, 3)), ((14, 15), (4, 5)), ((14, 30), (4, 5))],
-)
-def test_ssml_offsets_map_back_to_text(spiel_module, ssml_range, expected):
+def test_ssml_offsets_map_back_to_text(spiel_module):
     """Ranges in SSML, including escaped characters, map back to the plain text."""
 
     spiel = spiel_module
-    builder = spiel._SSMLBuilder("a < b", 0)
-    ssml, offsets = builder.build()
-    assert ssml == "<speak>a &lt; b</speak>"
-    assert spiel._SSMLBuilder.to_source_range(offsets, *ssml_range) == expected
+    builder = spiel._SSMLBuilder("a < b", VoiceFeature.SSML_PROSODY, 100)
+    ssml, is_ssml, offsets = builder.build()
+    assert is_ssml
+    assert ssml == '<speak><prosody range="+100%">a &lt; b</prosody></speak>'
+    a, lt, b = ssml.index("a &lt;"), ssml.index("&lt;"), ssml.index("b</")
+    to_source = spiel._SSMLBuilder.to_source_range
+    assert to_source(offsets, a, a + 1) == (0, 1)
+    assert to_source(offsets, lt, lt + 4) == (2, 3)
+    assert to_source(offsets, b, b + 1) == (4, 5)
+    assert to_source(offsets, b, len(ssml) + 10) == (4, 5)
 
 
 @pytest.mark.unit
@@ -332,3 +334,113 @@ def test_pitch_range_keeps_say_all_offsets(spiel_server):
     start = utterance.props.text.index("world")
     spiel_server._speaker.emit("word-started", utterance, start, start + 5)
     assert reports == [(SayAllContext.PROGRESS, 26, 31)]
+
+
+def name(symbol: str) -> str:
+    """Returns the markup asking the voice to speak the name of symbol."""
+
+    return f' <say-as interpret-as="characters">{symbol}</say-as> '
+
+
+def text_for_level(server, text: str, level: str, acss: dict[str, Any] | None = None) -> str:
+    """Returns what the voice is given for text at the punctuation level."""
+
+    from orca.acss import ACSS
+    from orca.speechserver import PunctuationStyle
+
+    server.update_punctuation_level(PunctuationStyle[level.upper()])
+    server.speak(text, ACSS(acss or {}))
+    result = spoken(server)[-1].props.text
+    return result.removeprefix("<speak>").removesuffix("</speak>")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        # Speech Dispatcher: "user example com (or not)."
+        ("none", "user example com (or not)."),
+        # Speech Dispatcher: "user at example dot com (or not)."
+        ("some", f"user{name('@')}example{name('.')}com (or not)."),
+        # Speech Dispatcher: "user at example dot com  left paren(or not right paren)."
+        ("most", f"user{name('@')}example{name('.')}com {name('(')}(or not{name(')')})."),
+        # Speech Dispatcher: "... left paren(or not right paren) dot."
+        ("all", f"user{name('@')}example{name('.')}com {name('(')}(or not{name(')')}){name('.')}"),
+    ],
+)
+def test_punctuation_levels_match_speech_dispatcher(spiel_server, level, expected):
+    """Symbols are named at their level or above, and removed below it unless kept."""
+
+    assert text_for_level(spiel_server, "user@example.com (or not).", level) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        ("none", "Pay: $5.99   9  off; see  3"),
+        ("some", f"Pay: $5.99 {name('&amp;')} 9{name('%')} off; see {name('#')}3"),
+        (
+            "most",
+            f"Pay{name(':')}: $5.99 {name('&amp;')} 9{name('%')} off{name(';')}; see {name('#')}3",
+        ),
+        (
+            "all",
+            (
+                f"Pay{name(':')}: {name('$')}5.99 {name('&amp;')} 9{name('%')} off{name(';')}; "
+                f"see {name('#')}3"
+            ),
+        ),
+    ],
+)
+def test_punctuation_levels_with_numbers(spiel_server, level, expected):
+    """Decimal points are left alone; other symbols follow their levels."""
+
+    assert text_for_level(spiel_server, "Pay: $5.99 & 9% off; see #3", level) == expected
+
+
+@pytest.mark.unit
+def test_punctuation_in_words_and_numbers(spiel_server):
+    """In-word apostrophes are named only at All; negative numbers are left to the voice."""
+
+    assert text_for_level(spiel_server, "Don't go -5", "most") == "Don't go -5"
+    assert text_for_level(spiel_server, "Don't go -5", "all") == f"Don{name(chr(39))}t go -5"
+    assert text_for_level(spiel_server, "Wait... ok", "all") == f"Wait{name('…')}... ok"
+    assert text_for_level(spiel_server, "Wait... ok", "most") == "Wait... ok"
+
+
+@pytest.mark.unit
+def test_punctuation_override_is_scoped_to_utterance(spiel_server):
+    """Code presentation speaks all punctuation for its own utterance only."""
+
+    from orca.speechserver import PunctuationStyle
+
+    code = text_for_level(spiel_server, "x = 1", "none", {"punctuations": "all"})
+    assert code == f"x {name('=')} 1"
+    assert spiel_server._current_punctuation_level == PunctuationStyle.NONE
+    spiel_server.speak("x = 1")
+    assert spoken(spiel_server)[-1].props.text == "x   1"
+
+
+@pytest.mark.unit
+def test_punctuation_without_say_as_support(spiel_server):
+    """Without say-as, symbols are still removed below their level, but otherwise left alone."""
+
+    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
+    assert text_for_level(spiel_server, "a@b.c", "none") == "a b c"
+    assert text_for_level(spiel_server, "a@b.c", "all") == "a@b.c"
+    assert not spoken(spiel_server)[-1].props.is_ssml
+
+
+@pytest.mark.unit
+def test_punctuation_keeps_say_all_offsets(spiel_server):
+    """Word offsets after a symbol's name still map back to the plain text."""
+
+    from orca.speechserver import PunctuationStyle, SayAllContext
+
+    spiel_server.update_punctuation_level(PunctuationStyle.SOME)
+    reports = say_all(spiel_server, [("me@home now", 50)])
+    utterance = spoken(spiel_server)[0]
+    start = utterance.props.text.index("now")
+    spiel_server._speaker.emit("word-started", utterance, start, start + 3)
+    assert reports == [(SayAllContext.PROGRESS, 58, 61)]
