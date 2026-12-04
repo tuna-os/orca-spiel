@@ -1,0 +1,46 @@
+{
+ "key_echo": {
+  "n": 30,
+  "median_ms": 45.7,
+  "mean_ms": 53.2,
+  "p90_ms": 84.6,
+  "min_ms": 30.8,
+  "max_ms": 109.6
+ },
+ "char_echo": {
+  "n": 30,
+  "median_ms": 70.7,
+  "mean_ms": 68.2,
+  "p90_ms": 98.2,
+  "min_ms": 31.4,
+  "max_ms": 139.0
+ },
+ "cancel": {
+  "n": 30,
+  "median_ms": 8.2,
+  "mean_ms": 7.3,
+  "p90_ms": 10.1,
+  "min_ms": 1.4,
+  "max_ms": 12.5
+ },
+ "interrupt_end": {
+  "n": 30,
+  "median_ms": 311.6,
+  "mean_ms": 316.6,
+  "p90_ms": 365.1,
+  "min_ms": 233.9,
+  "max_ms": 519.6
+ },
+ "interrupt_onset": {
+  "n": 30,
+  "median_ms": 46.6,
+  "mean_ms": 54.4,
+  "p90_ms": 84.4,
+  "min_ms": 30.9,
+  "max_ms": 120.3
+ },
+ "interrupt_lost": {
+  "n": 0
+ },
+ "backend": "spiel"
+}

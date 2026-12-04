@@ -1,0 +1,38 @@
+{
+ "Hello, world. How are you? Fine!": {
+  "none": "<speak>Hello, world. How are you? Fine!</speak>",
+  "some": "<speak>Hello, world. How are you? Fine!</speak>",
+  "most": "<speak>Hello, world. How are you? Fine!</speak>",
+  "all": "<speak>Hello comma, world dot. How are you question? Fine bang!</speak>"
+ },
+ "Email me at user@example.com (or not).": {
+  "none": "<speak>Email me at user example com (or not).</speak>",
+  "some": "<speak>Email me at user at example dot com (or not).</speak>",
+  "most": "<speak>Email me at user at example dot com  left paren(or not right paren).</speak>",
+  "all": "<speak>Email me at user at example dot com  left paren(or not right paren) dot.</speak>"
+ },
+ "Price: $5.99 & 10% off; see #3 / page 4 - done": {
+  "none": "<speak>Price: $5 .99   10  off; see  3   page 4 - done</speak>",
+  "some": "<speak>Price: $5 .99  and  10 percent  off; see  number 3  slash  page 4 - done</speak>",
+  "most": "<speak>Price colon: $5 .99  and  10 percent  off semi; see  number 3  slash  page 4  dash- done</speak>",
+  "all": "<speak>Price colon:  dollar 5 .99  and  10 percent  off semi; see  number 3  slash  page 4  dash- done</speak>"
+ },
+ "Don't say \"quote\" [bracket] {brace} under_score back\\slash ~tilde ^caret |bar `grave": {
+  "none": "<speak>Don&apos;t say  quote   bracket   brace  under score back slash  tilde  caret  bar  grave</speak>",
+  "some": "<speak>Don&apos;t say  quote   bracket   brace  under score back slash  tilde  caret  bar  grave</speak>",
+  "most": "<speak>Don&apos;t say  quote quote quote   left bracket bracket right bracket   left brace brace right brace  under line score back backslash slash  tilda tilde  caret caret  bar bar  graav grave</speak>",
+  "all": "<speak>Don tick t say  quote quote quote   left bracket bracket right bracket   left brace brace right brace  under line score back backslash slash  tilda tilde  caret caret  bar bar  graav grave</speak>"
+ },
+ "Wait... really? Yes; it's 3.14 and -5.": {
+  "none": "<speak>Wait... really? Yes; it&apos;s 3 .14 and  minus 5.</speak>",
+  "some": "<speak>Wait... really? Yes; it&apos;s 3 .14 and  minus 5.</speak>",
+  "most": "<speak>Wait... really? Yes semi; it&apos;s 3 .14 and  minus 5.</speak>",
+  "all": "<speak>Wait dot dot dot... really question? Yes semi; it tick s 3 .14 and  minus 5 dot.</speak>"
+ },
+ "a+b=c, x*y<z>w": {
+  "none": "<speak>a b c, x y z w</speak>",
+  "some": "<speak>a plus b equals c, x star y less z greater w</speak>",
+  "most": "<speak>a plus b equals c, x star y less z greater w</speak>",
+  "all": "<speak>a plus b equals c comma, x star y less z greater w</speak>"
+ }
+}
