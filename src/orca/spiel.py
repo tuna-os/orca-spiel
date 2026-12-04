@@ -169,7 +169,42 @@ class SpeechServer(speechserver.SpeechServer):
 
     def _get_language(self, acss_family: VoiceFamily | None) -> str:
         lang, dialect = self._get_language_and_dialect(acss_family)
+        if not dialect:
+            return lang
         return lang + "-" + dialect
+
+    def _get_utterance_language(self, voice: Any, acss_family: VoiceFamily | None) -> str:
+        """Returns the language voice should speak, preferring the one acss_family asks for.
+
+        Providers such as eSpeak offer each voice in many languages and use the utterance's
+        language to choose the pronunciation rules. Without it, they fall back to their own
+        default language. Like Speech Dispatcher's set_language(), this prefers an exact
+        language-dialect match, then the language alone, then any dialect of the language.
+        """
+
+        lang, dialect = self._normalized_language_and_dialect(
+            *self._get_language_and_dialect(acss_family)
+        )
+        if not lang:
+            return ""
+
+        languages = list(voice.props.languages)
+        if not languages:
+            return self._get_language(acss_family)
+
+        wanted = f"{lang}-{dialect}" if dialect else lang
+        same_language = []
+        for language in languages:
+            normalized = language.lower().replace("_", "-")
+            if normalized == wanted:
+                return language
+            if normalized == lang or normalized.startswith(f"{lang}-"):
+                same_language.append(language)
+
+        for language in same_language:
+            if language.lower() == lang:
+                return language
+        return same_language[0] if same_language else ""
 
     def _get_voice(self, acss_family: VoiceFamily | None) -> Any:
         """Return a Spiel voice for an ACSS family.
@@ -321,7 +356,8 @@ class SpeechServer(speechserver.SpeechServer):
         pitch = self._get_pitch(acss.get(ACSS.AVERAGE_PITCH, default.get(ACSS.AVERAGE_PITCH, 5.0)))
         rate = self._get_rate(acss.get(ACSS.RATE, default.get(ACSS.RATE, 50)))
         volume = self._get_volume(acss.get(ACSS.GAIN, default.get(ACSS.GAIN, 5.0)))
-        voice = self._get_voice(acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None))))
+        family = acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None)))
+        voice = self._get_voice(family)
 
         if voice is None:
             debug.print_message(debug.LEVEL_WARNING, "No available voices", True)
@@ -340,6 +376,7 @@ class SpeechServer(speechserver.SpeechServer):
             rate=rate,
             volume=volume,
             voice=voice,
+            language=self._get_utterance_language(voice, family),
             is_ssml=is_ssml,
         )
 
