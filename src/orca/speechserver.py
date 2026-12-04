@@ -440,6 +440,11 @@ class SpeechServer:
 
         return ()
 
+    def get_output_module_name(self, module_id: str) -> str:
+        """Returns the name to present for the output module module_id."""
+
+        return self._SERVER_NAMES.get(module_id, module_id)
+
     def get_voice_families_for_language(
         self,
         language: str,

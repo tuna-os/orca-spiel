@@ -784,6 +784,24 @@ class TestSpeechManager:
         assert result is True
         mock_server.set_output_module.assert_called_once_with("espeak")
 
+    def test_cycle_synthesizer_presents_name(self, test_context: OrcaTestContext) -> None:
+        """Test cycle_synthesizer presents the synthesizer's name rather than its id."""
+
+        mock_server = test_context.Mock()
+        mock_server.list_output_modules.return_value = ("org.espeak.Speech.Provider", "b")
+        mock_server.get_output_module.return_value = "b"
+        mock_server.get_output_module_name.return_value = "eSpeak NG"
+        essential_modules = self._setup_dependencies(test_context)
+        from orca.speech_manager import SpeechManager
+
+        manager = SpeechManager()
+        test_context.patch_object(manager, "_get_server", return_value=mock_server)
+        manager.cycle_synthesizer(script=test_context.Mock())
+        mock_server.set_output_module.assert_called_once_with("org.espeak.Speech.Provider")
+        mock_server.get_output_module_name.assert_called_once_with("org.espeak.Speech.Provider")
+        presenter = essential_modules["orca.presentation_manager"].get_manager.return_value
+        presenter.present_message.assert_called_once_with("eSpeak NG")
+
     def test_get_voice_set_voice_falls_back_to_set_default(
         self, test_context: OrcaTestContext
     ) -> None:
@@ -1452,6 +1470,33 @@ class TestVoicesPreferencesGridUI:
         assert result["speech-server-factory"] == "spiel"
         assert result["speech-server"] == "Spiel"
         assert result["synthesizer"] == "Piper"
+
+    def test_synthesizers_show_names_and_keep_ids(self, test_context: OrcaTestContext) -> None:
+        """Test the synthesizer combo shows names but selects and saves ids."""
+
+        self._setup_dependencies(test_context)
+        from orca.speech_manager_preferences_grid import VoicesPreferencesGrid
+
+        names = {"default": "Default Synthesizer", "org.espeak.Speech.Provider": "eSpeak NG"}
+        rows: list[list[str]] = []
+        model = test_context.Mock()
+        model.append.side_effect = rows.append
+        model.__iter__ = lambda _self: iter(rows)
+        model.__len__ = lambda _self: len(rows)
+        model.__bool__ = lambda _self: True
+
+        grid_mock = test_context.Mock()
+        grid_mock._speech_synthesizers_combo.get_model.return_value = model
+        manager = grid_mock._manager
+        manager.get_available_synthesizers.return_value = list(names)
+        manager.get_synthesizer_name.side_effect = names.get
+        manager.get_current_synthesizer.return_value = "org.espeak.Speech.Provider"
+
+        VoicesPreferencesGrid._populate_speech_synthesizers(grid_mock)
+
+        assert rows == [list(item[::-1]) for item in names.items()]
+        grid_mock._speech_synthesizers_combo.set_active.assert_called_once_with(1)
+        manager.set_current_synthesizer.assert_called_once_with("org.espeak.Speech.Provider")
 
 
 @pytest.mark.unit

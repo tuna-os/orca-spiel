@@ -689,6 +689,13 @@ class SpeechManager(Extension):
         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
         return result
 
+    def get_synthesizer_name(self, synthesizer: str) -> str:
+        """Returns the name to present for the synthesizer with the given id."""
+
+        if (server := self.get_server()) is None:
+            return synthesizer
+        return server.get_output_module_name(synthesizer)
+
     @dbus_service.getter
     def get_available_voices(self) -> list[str]:
         """Returns a list of available voices for the current synthesizer."""
@@ -1772,7 +1779,8 @@ class SpeechManager(Extension):
 
         server.set_output_module(available[index])
         if script is not None and notify_user:
-            presentation_manager.get_manager().present_message(available[index])
+            name = server.get_output_module_name(available[index])
+            presentation_manager.get_manager().present_message(name)
         return True
 
     def get_speech_is_enabled_and_not_muted(self) -> bool:
