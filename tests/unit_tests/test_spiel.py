@@ -114,8 +114,10 @@ def spiel_module(test_context, monkeypatch):
     i18n.C_ = lambda _context, value: value
     i18n.ngettext = lambda singular, plural, count: singular if count == 1 else plural
     test_context.patch_module("orca.orca_i18n", i18n)
+    test_context.patch_module("orca.orca_platform", Mock(version="test", revision=""))
     from orca import spiel
 
+    monkeypatch.setattr(spiel.sound, "get_player", Mock())
     fake_spiel = SimpleNamespace(VoiceFeature=VoiceFeature, Utterance=Utterance)
     monkeypatch.setattr(spiel, "Spiel", fake_spiel, raising=False)
     monkeypatch.setattr(spiel, "_SPIEL_AVAILABLE", True)
@@ -444,3 +446,74 @@ def test_punctuation_keeps_say_all_offsets(spiel_server):
     start = utterance.props.text.index("now")
     spiel_server._speaker.emit("word-started", utterance, start, start + 3)
     assert reports == [(SayAllContext.PROGRESS, 58, 61)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("cap_style", "expected", "icon"),
+    [
+        # Speech Dispatcher lowercases the character so the synthesizer adds nothing.
+        ("none", "<speak>" + name("a").strip() + "</speak>", False),
+        # Speech Dispatcher has the synthesizer say "capital" for this character only.
+        ("spell", "<speak>capital " + name("A").strip() + "</speak>", False),
+        # Speech Dispatcher's icon is a sound before the letter.
+        ("icon", "<speak>" + name("A").strip() + "</speak>", True),
+        (None, "<speak>" + name("A").strip() + "</speak>", False),
+    ],
+)
+def test_capitalization_style_for_characters(spiel_server, cap_style, expected, icon):
+    """Each capitalization style presents a capital letter as Speech Dispatcher does."""
+
+    from orca import sound
+    from orca.acss import ACSS
+    from orca.speechserver import CapitalizationStyle
+
+    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.SSML_SAY_AS_CHARACTERS)]
+    style = CapitalizationStyle(cap_style) if cap_style else None
+    spiel_server.speak_character("A", ACSS({}), style)
+    assert spoken(spiel_server)[-1].props.text == expected
+    assert sound.get_player.return_value.play.called == icon
+
+
+@pytest.mark.unit
+def test_capitalization_spell_without_say_as(spiel_server):
+    """Voices without say-as support are given the plain words."""
+
+    from orca.acss import ACSS
+    from orca.speechserver import CapitalizationStyle
+
+    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
+    spiel_server.speak_character("B", ACSS({}), CapitalizationStyle.SPELL)
+    assert spoken(spiel_server)[-1].props.text == "capital B"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["speak", "speak_key_event"])
+@pytest.mark.parametrize(("style", "icon"), [("icon", True), ("spell", False), ("none", False)])
+def test_capitalization_icon_applies_to_every_capital(spiel_server, method, style, icon):
+    """Like Speech Dispatcher's global setting, only the icon style applies outside characters."""
+
+    from orca import sound
+
+    spiel_server.update_capitalization_style(style)
+    argument: Any = "Q"
+    if method == "speak_key_event":
+        argument = Mock()
+        argument.get_key_name.return_value = "Q"
+        argument.get_locking_state_string.return_value = ""
+    getattr(spiel_server, method)(argument)
+    assert sound.get_player.return_value.play.called == icon
+    assert "capital" not in spoken(spiel_server)[-1].props.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("character", ["<", "&", ">"])
+def test_characters_are_escaped(spiel_server, character):
+    """Characters spoken by name are escaped so the SSML stays well formed."""
+
+    from orca.acss import ACSS
+
+    spiel_server.speak_character(character, ACSS({}))
+    text = spoken(spiel_server)[-1].props.text
+    escaped = {"<": "&lt;", "&": "&amp;", ">": "&gt;"}[character]
+    assert f">{escaped}</say-as>" in text

@@ -31,6 +31,7 @@ from __future__ import annotations
 import time
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
+from xml.sax.saxutils import escape as xml_escape
 
 import gi
 
@@ -42,7 +43,7 @@ try:
 except Exception:
     _SPIEL_AVAILABLE = False
 
-from . import debug, guilabels, speechserver, systemd
+from . import debug, guilabels, messages, sound, speechserver, systemd
 from .acss import ACSS
 from .speechserver import CapitalizationStyle, PunctuationStyle, VoiceFamily
 from .ssml import SSML
@@ -271,6 +272,11 @@ class SpeechServer(speechserver.SpeechServer):
 
     DEFAULT_SPEAKER: Any = None
 
+    # A short click, like eSpeak's capitals sound which Speech Dispatcher's "icon" uses.
+    _CAPITALIZATION_ICON_DURATION: ClassVar[float] = 0.03
+    _CAPITALIZATION_ICON_FREQUENCY: ClassVar[int] = 1600
+    _CAPITALIZATION_ICON_VOLUME: ClassVar[float] = 0.5
+
     @staticmethod
     def get_factory_name() -> str:
         return guilabels.SPIEL
@@ -344,6 +350,7 @@ class SpeechServer(speechserver.SpeechServer):
         self._voices_id: int | None = None
         self._default_voice_name: str = ""
         self._current_voice: Any = None
+        self._current_capitalization_style: str = CapitalizationStyle.NONE.value
         if not _SPIEL_AVAILABLE:
             msg = "ERROR: Spiel is not available"
             debug.print_message(debug.LEVEL_WARNING, msg, True)
@@ -657,25 +664,73 @@ class SpeechServer(speechserver.SpeechServer):
         if not acss:
             acss = ACSS(self._default_voice)
 
-        voice = self._get_voice(acss.get(ACSS.FAMILY, VoiceFamily(None)))
+        family = acss.get(ACSS.FAMILY, self._default_voice.get(ACSS.FAMILY, VoiceFamily(None)))
+        voice = self._get_voice(family)
         if voice is None:
             debug.print_message(debug.LEVEL_WARNING, "No available voices", True)
             return
 
+        # As Speech Dispatcher does, don't let the synthesizer present capitalization of
+        # its own when the style is none. The uppercase voice still applies.
+        if cap_style == CapitalizationStyle.NONE:
+            character = character.lower()
+        elif cap_style == CapitalizationStyle.ICON:
+            self._play_capitalization_icon(acss)
+
         features = voice.props.features
+        escaped = _SSMLBuilder._ESCAPES.get(character, character)
         if features & Spiel.VoiceFeature.SSML_SAY_AS_CHARACTERS_GLYPHS:
-            text = (
-                "<speak>"
-                f'<say-as interpret-as="characters" format="glyphs">{character}</say-as>'
-                "</speak>"
-            )
+            text = f'<say-as interpret-as="characters" format="glyphs">{escaped}</say-as>'
         elif features & Spiel.VoiceFeature.SSML_SAY_AS_CHARACTERS:
-            text = f'<speak><say-as interpret-as="characters">{character}</say-as></speak>'
+            text = f'<say-as interpret-as="characters">{escaped}</say-as>'
+        else:
+            text = ""
+
+        if cap_style == CapitalizationStyle.SPELL:
+            # Speech Dispatcher asks the synthesizer to say "capital"; Spiel has no such
+            # setting, so we say it ourselves.
+            before, _, after = messages.CAPITAL_LETTER.partition("%s")
+            if text:
+                text = f"<speak>{xml_escape(before)}{text}{xml_escape(after)}</speak>"
+            else:
+                text = messages.CAPITAL_LETTER % character
+        elif text:
+            text = f"<speak>{text}</speak>"
         else:
             text = character
 
         utterance = self._create_utterance(text, acss)
         self._speak_utterance(utterance, acss)
+
+    def _play_capitalization_icon(self, acss: ACSS) -> None:
+        """Plays a short tone before a capital letter, as Speech Dispatcher's "icon" does."""
+
+        gain = acss.get(ACSS.GAIN, self._default_voice.get(ACSS.GAIN, 10.0))
+        volume = self._CAPITALIZATION_ICON_VOLUME * max(0.0, min(1.0, gain / 10.0))
+        tone = sound.Tone(
+            self._CAPITALIZATION_ICON_DURATION,
+            self._CAPITALIZATION_ICON_FREQUENCY,
+            volume,
+        )
+        sound.get_player().play(tone, interrupt=True)
+
+    def _get_capitalization_style_for(self, character: str) -> CapitalizationStyle | None:
+        """Returns the style applied to character when it is not spoken as a character."""
+
+        # Speech Dispatcher applies the icon style to everything it speaks, but the spell
+        # style only to characters, which is done via speak_character().
+        if (
+            character.isupper()
+            and character.isalpha()
+            and self._current_capitalization_style == CapitalizationStyle.ICON.value
+        ):
+            return CapitalizationStyle.ICON
+        return None
+
+    def update_capitalization_style(self, style: str) -> None:
+        """Updates the capitalization style used by the speech server."""
+
+        self._current_capitalization_style = style
 
     def speak_key_event(self, event: input_event.KeyboardEvent, acss: ACSS | None = None) -> None:
         """Speaks event."""
@@ -687,7 +742,8 @@ class SpeechServer(speechserver.SpeechServer):
             tokens = ["SPIEL: Speaking '", event_string, "' as key"]
             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
             self._apply_acss(acss)
-            self.speak_character(event_string, acss)
+            cap_style = self._get_capitalization_style_for(event_string)
+            self.speak_character(event_string, acss, cap_style)
         else:
             tokens = ["SPIEL: Speaking '", event_string, "' as string"]
             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
@@ -704,7 +760,7 @@ class SpeechServer(speechserver.SpeechServer):
             tokens = ["SPIEL: Speaking '", text, "' as char"]
             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
             self._apply_acss(acss)
-            self.speak_character(text, acss)
+            self.speak_character(text, acss, self._get_capitalization_style_for(text))
         else:
             tokens = ["SPIEL: Speaking '", text, "' as string"]
             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
