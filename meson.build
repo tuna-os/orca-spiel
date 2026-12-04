@@ -1,6 +1,11 @@
 project('orca',
   version: '51.3',
   meson_version: '>= 1.0.0',
+  default_options: [
+    # Spiel's own subproject, used when building Spiel as a fallback (see below).
+    'libspeechprovider:docs=false',
+    'libspeechprovider:tests=false',
+  ],
 )
 
 python = import('python')
