@@ -334,7 +334,28 @@ class SpeechServer(speechserver.SpeechServer):
 
     # *** Instance methods ***
 
+    @classmethod
+    def _ensure_speaker(cls) -> None:
+        """Creates the speaker shared by all providers, if it does not exist yet."""
+
+        if not _SPIEL_AVAILABLE or SpeechServer.DEFAULT_SPEAKER is not None:
+            return
+
+        SpeechServer.DEFAULT_SPEAKER = Spiel.Speaker.new_sync(None)
+        SpeechServer.DEFAULT_SPEAKER.props.providers.connect(
+            "items-changed",
+            SpeechServer._update_providers,
+        )
+        SpeechServer._update_providers(SpeechServer.DEFAULT_SPEAKER.props.providers)
+
     def __init__(self, server_id: str) -> None:
+        # The providers are only known once there is a speaker.
+        try:
+            SpeechServer._ensure_speaker()
+        except Exception as error:
+            tokens = ["ERROR: Spiel speaker could not be created:", error]
+            debug.print_tokens(debug.LEVEL_WARNING, tokens, True)
+
         # The speechServerInfo setting is not connected to the speechServerFactory. As a result,
         # the user's chosen server (synthesizer) might be from speech-dispatcher.
         if (
@@ -546,13 +567,7 @@ class SpeechServer(speechserver.SpeechServer):
 
     def _init(self) -> None:
         # Maintain a speaker singleton for all providers
-        if SpeechServer.DEFAULT_SPEAKER is None:
-            SpeechServer.DEFAULT_SPEAKER = Spiel.Speaker.new_sync(None)
-            SpeechServer.DEFAULT_SPEAKER.props.providers.connect(
-                "items-changed",
-                SpeechServer._update_providers,
-            )
-            SpeechServer._update_providers(SpeechServer.DEFAULT_SPEAKER.props.providers)
+        SpeechServer._ensure_speaker()
 
         self._speaker = SpeechServer.DEFAULT_SPEAKER
         self._current_voice_properties = {}
@@ -959,12 +974,19 @@ class SpeechServer(speechserver.SpeechServer):
         return candidates
 
     def get_output_module(self) -> str:
-        """Returns the output module associated with this speech server."""
+        """Returns the id of the provider this speech server is using."""
 
+        # Like Speech Dispatcher's module names, this must be an id set_output_module() and
+        # list_output_modules() understand; get_info() has the provider's display name.
         if self._provider is not None:
-            return self._provider.props.name
+            return self._provider.props.well_known_name
 
-        return self._id
+        return ""
+
+    def list_output_modules(self) -> tuple[str, ...]:
+        """Returns the ids of the available providers."""
+
+        return tuple(SpeechServer._active_providers)
 
     def set_output_module(self, module_id: str) -> None:
         """Set the speech output module to the specified provider."""

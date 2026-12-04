@@ -517,3 +517,51 @@ def test_characters_are_escaped(spiel_server, character):
     text = spoken(spiel_server)[-1].props.text
     escaped = {"<": "&lt;", "&": "&amp;", ">": "&gt;"}[character]
     assert f">{escaped}</say-as>" in text
+
+
+class ListModel(list):
+    """A list which, like a Gio.ListModel, can be connected to."""
+
+    def connect(self, *_args: Any) -> int:
+        return 1
+
+    def disconnect(self, _handler_id: int) -> None:
+        return
+
+
+def make_provider(well_known_name: str, name: str, voices: list[Any] | None = None) -> Any:
+    """Returns a stand-in for a Spiel.Provider."""
+
+    return SimpleNamespace(
+        props=SimpleNamespace(
+            name=name,
+            well_known_name=well_known_name,
+            voices=ListModel(voices if voices is not None else [make_voice()]),
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_output_module_ids_round_trip(spiel_server, monkeypatch):
+    """The current synthesizer is reported with the id the synthesizer list and setter use."""
+
+    from orca import spiel
+
+    espeak = make_provider("org.espeak.Speech.Provider", "eSpeak NG")
+    piper = make_provider("ai.piper.Speech.Provider", "Piper")
+    providers = {p.props.well_known_name: p for p in (espeak, piper)}
+    monkeypatch.setattr(spiel.SpeechServer, "_active_providers", providers)
+    monkeypatch.setattr(spiel.SpeechServer, "_active_servers", {})
+    spiel_server._provider = espeak
+    spiel_server._id = espeak.props.well_known_name
+    monkeypatch.setattr(spiel_server, "update_voices", lambda *_args: None)
+
+    assert spiel_server.list_output_modules() == (
+        "org.espeak.Speech.Provider",
+        "ai.piper.Speech.Provider",
+    )
+    assert spiel_server.get_output_module() == "org.espeak.Speech.Provider"
+    spiel_server.set_output_module("ai.piper.Speech.Provider")
+    assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
+    spiel_server.set_output_module("not.a.Provider")
+    assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
