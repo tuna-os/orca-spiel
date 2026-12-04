@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from xml.sax.saxutils import escape as xml_escape
 
 import gi
+from gi.repository import Gio, GLib
 
 try:
     gi.require_version("Spiel", "1.0")
@@ -982,6 +983,35 @@ class SpeechServer(speechserver.SpeechServer):
             return self._provider.props.well_known_name
 
         return ""
+
+    def is_responsive(self, timeout: float = 2.0) -> bool:
+        """Returns True if the provider answers a D-Bus ping within timeout seconds."""
+
+        # Like Speech Dispatcher's probe, this is a round trip to the process doing the
+        # synthesis. Providers are D-Bus activatable, so one which has exited is restarted.
+        if self._speaker is None or self._provider is None:
+            return False
+
+        name = self._provider.props.well_known_name
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(
+                name,
+                "/",
+                "org.freedesktop.DBus.Peer",
+                "Ping",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                int(timeout * 1000),
+                None,
+            )
+        except GLib.Error as error:
+            tokens = [self._LOG_PREFIX, ": Provider", name, "is not responsive:", error.message]
+            debug.print_tokens(debug.LEVEL_WARNING, tokens, True)
+            return False
+
+        return True
 
     def list_output_modules(self) -> tuple[str, ...]:
         """Returns the ids of the available providers."""

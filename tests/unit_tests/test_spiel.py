@@ -565,3 +565,29 @@ def test_output_module_ids_round_trip(spiel_server, monkeypatch):
     assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
     spiel_server.set_output_module("not.a.Provider")
     assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
+
+
+@pytest.mark.unit
+def test_is_responsive_pings_the_provider(spiel_server, monkeypatch):
+    """The health check is a D-Bus round trip to the provider, bounded by the timeout."""
+
+    from orca import spiel
+
+    bus = Mock()
+    monkeypatch.setattr(spiel.Gio, "bus_get_sync", Mock(return_value=bus))
+    assert spiel_server.is_responsive(timeout=1.5)
+    args = bus.call_sync.call_args.args
+    assert args[0] == "org.example.Speech.Provider"
+    assert args[2:4] == ("org.freedesktop.DBus.Peer", "Ping")
+    assert args[7] == 1500
+
+    bus.call_sync.side_effect = spiel.GLib.Error("Timeout was reached")
+    assert not spiel_server.is_responsive()
+
+
+@pytest.mark.unit
+def test_is_responsive_without_provider(spiel_server):
+    """Without a provider there is nothing to speak with."""
+
+    spiel_server._provider = None
+    assert not spiel_server.is_responsive()
