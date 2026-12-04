@@ -337,7 +337,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
             ),
             (
                 guilabels.VOICE_SPEECH_SYNTHESIZER,
-                Gtk.ListStore(GObject.TYPE_STRING),
+                Gtk.ListStore(GObject.TYPE_STRING, GObject.TYPE_STRING),
                 self._on_speech_synthesizer_changed,
             ),
             (guilabels.PUNCTUATION_STYLE, punctuation_model, self._on_punctuation_changed),
@@ -621,13 +621,15 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
 
         model = self._speech_synthesizers_combo.get_model()
         if not model:
-            model = Gtk.ListStore(str)
+            model = Gtk.ListStore(str, str)
         self._speech_synthesizers_combo.set_model(None)
         model.clear()
 
+        # Show each synthesizer's name, e.g. the name of a Spiel provider rather than its
+        # D-Bus name, but keep its id for the settings.
         available = self._manager.get_available_synthesizers()
-        for synth_name in available:
-            model.append([synth_name])
+        for synth_id in available:
+            model.append([self._manager.get_synthesizer_name(synth_id), synth_id])
 
         self._speech_synthesizers_combo.set_model(model)
 
@@ -635,7 +637,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
         found = False
         selected_synth = None
         for i, row in enumerate(model):
-            if row[0] == current:
+            if row[1] == current:
                 self._speech_synthesizers_combo.set_active(i)
                 selected_synth = current
                 found = True
@@ -645,7 +647,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
             self._speech_synthesizers_combo.set_active(0)
             tree_iter = model.get_iter_first()
             if tree_iter:
-                selected_synth = model.get_value(tree_iter, 0)
+                selected_synth = model.get_value(tree_iter, 1)
 
         if selected_synth:
             self._manager.set_current_synthesizer(selected_synth)
@@ -785,7 +787,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
 
         model = widget.get_model()
         tree_iter = model.get_iter(active)
-        synth_name = model.get_value(tree_iter, 0)
+        synth_name = model.get_value(tree_iter, 1)
 
         # Without the override, script activation reverts
         # the live module to the dconf value before the user has clicked save.
