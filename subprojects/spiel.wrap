@@ -1,5 +1,5 @@
 [wrap-git]
 directory=spiel
 url=https://github.com/project-spiel/libspiel.git
-revision=SPIEL_1_0_1
+revision=SPIEL_1_0_4
 depth=1
