@@ -1,0 +1,108 @@
+From daecf66308cb402fde130ac62c793f8521b6cf17 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:03:34 +0000
+Subject: [PATCH 09/12] Spiel: Implement the speech server health check
+
+The speech manager only uses a server whose is_responsive() returns True.
+The Speech Dispatcher backend probes the daemon with a round trip bounded
+by a timeout, so that a wedged daemon is noticed instead of hanging Orca.
+The Spiel backend inherited the default, which always returns True.
+
+Spiel's providers are D-Bus services, so ping the current provider with
+org.freedesktop.DBus.Peer.Ping, bounded by the timeout. Providers are D-Bus
+activatable, so one which has exited is restarted by the ping; one which
+is stuck is reported as not responsive.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              | 30 ++++++++++++++++++++++++++++++
+ tests/unit_tests/test_spiel.py | 26 ++++++++++++++++++++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index 6a369a7f3..0aac24347 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
+ from xml.sax.saxutils import escape as xml_escape
+ 
+ import gi
++from gi.repository import Gio, GLib
+ 
+ try:
+     gi.require_version("Spiel", "1.0")
+@@ -983,6 +984,35 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+         return ""
+ 
++    def is_responsive(self, timeout: float = 2.0) -> bool:
++        """Returns True if the provider answers a D-Bus ping within timeout seconds."""
++
++        # Like Speech Dispatcher's probe, this is a round trip to the process doing the
++        # synthesis. Providers are D-Bus activatable, so one which has exited is restarted.
++        if self._speaker is None or self._provider is None:
++            return False
++
++        name = self._provider.props.well_known_name
++        try:
++            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
++            bus.call_sync(
++                name,
++                "/",
++                "org.freedesktop.DBus.Peer",
++                "Ping",
++                None,
++                None,
++                Gio.DBusCallFlags.NONE,
++                int(timeout * 1000),
++                None,
++            )
++        except GLib.Error as error:
++            tokens = [self._LOG_PREFIX, ": Provider", name, "is not responsive:", error.message]
++            debug.print_tokens(debug.LEVEL_WARNING, tokens, True)
++            return False
++
++        return True
++
+     def list_output_modules(self) -> tuple[str, ...]:
+         """Returns the ids of the available providers."""
+ 
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index fedf595f5..88e09afa8 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -565,3 +565,29 @@ def test_output_module_ids_round_trip(spiel_server, monkeypatch):
+     assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
+     spiel_server.set_output_module("not.a.Provider")
+     assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
++
++
++@pytest.mark.unit
++def test_is_responsive_pings_the_provider(spiel_server, monkeypatch):
++    """The health check is a D-Bus round trip to the provider, bounded by the timeout."""
++
++    from orca import spiel
++
++    bus = Mock()
++    monkeypatch.setattr(spiel.Gio, "bus_get_sync", Mock(return_value=bus))
++    assert spiel_server.is_responsive(timeout=1.5)
++    args = bus.call_sync.call_args.args
++    assert args[0] == "org.example.Speech.Provider"
++    assert args[2:4] == ("org.freedesktop.DBus.Peer", "Ping")
++    assert args[7] == 1500
++
++    bus.call_sync.side_effect = spiel.GLib.Error("Timeout was reached")
++    assert not spiel_server.is_responsive()
++
++
++@pytest.mark.unit
++def test_is_responsive_without_provider(spiel_server):
++    """Without a provider there is nothing to speak with."""
++
++    spiel_server._provider = None
++    assert not spiel_server.is_responsive()
+-- 
+2.43.0
+

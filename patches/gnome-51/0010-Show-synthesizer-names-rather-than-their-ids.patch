@@ -1,0 +1,196 @@
+From 727e7a26996baa31f6b36947c1243295cf90db45 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:04:45 +0000
+Subject: [PATCH 10/12] Show synthesizer names rather than their ids
+
+A synthesizer's id is what Orca stores and passes to the speech server.
+For Speech Dispatcher, the id is the output module's name, e.g.
+"espeak-ng". For Spiel, it is the provider's D-Bus name, e.g.
+"org.espeak.Speech.Provider", whereas the provider's name is "eSpeak NG".
+Preferences listed the ids and the cycle-synthesizer command spoke them.
+
+Add SpeechServer.get_output_module_name(), which returns the name the
+server knows for an id, and use it for the preferences combo box, which
+now keeps the id in a second column, and for the cycle-synthesizer
+command. Speech Dispatcher's modules have no other names, so nothing
+changes for them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/speech_manager.py                  | 10 ++++-
+ src/orca/speech_manager_preferences_grid.py | 16 ++++----
+ src/orca/speechserver.py                    |  5 +++
+ tests/unit_tests/test_speech_manager.py     | 45 +++++++++++++++++++++
+ 4 files changed, 68 insertions(+), 8 deletions(-)
+
+diff --git a/src/orca/speech_manager.py b/src/orca/speech_manager.py
+index 8e59286d0..b24ebfffc 100644
+--- a/src/orca/speech_manager.py
++++ b/src/orca/speech_manager.py
+@@ -689,6 +689,13 @@ class SpeechManager(Extension):
+         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+         return result
+ 
++    def get_synthesizer_name(self, synthesizer: str) -> str:
++        """Returns the name to present for the synthesizer with the given id."""
++
++        if (server := self.get_server()) is None:
++            return synthesizer
++        return server.get_output_module_name(synthesizer)
++
+     @dbus_service.getter
+     def get_available_voices(self) -> list[str]:
+         """Returns a list of available voices for the current synthesizer."""
+@@ -1772,7 +1779,8 @@ class SpeechManager(Extension):
+ 
+         server.set_output_module(available[index])
+         if script is not None and notify_user:
+-            presentation_manager.get_manager().present_message(available[index])
++            name = server.get_output_module_name(available[index])
++            presentation_manager.get_manager().present_message(name)
+         return True
+ 
+     def get_speech_is_enabled_and_not_muted(self) -> bool:
+diff --git a/src/orca/speech_manager_preferences_grid.py b/src/orca/speech_manager_preferences_grid.py
+index b9c9c9cae..2d94c664c 100644
+--- a/src/orca/speech_manager_preferences_grid.py
++++ b/src/orca/speech_manager_preferences_grid.py
+@@ -340,7 +340,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
+             ),
+             (
+                 guilabels.VOICE_SPEECH_SYNTHESIZER,
+-                Gtk.ListStore(GObject.TYPE_STRING),
++                Gtk.ListStore(GObject.TYPE_STRING, GObject.TYPE_STRING),
+                 self._on_speech_synthesizer_changed,
+             ),
+             (guilabels.PUNCTUATION_STYLE, punctuation_model, self._on_punctuation_changed),
+@@ -616,13 +616,15 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
+ 
+         model = self._speech_synthesizers_combo.get_model()
+         if not model:
+-            model = Gtk.ListStore(str)
++            model = Gtk.ListStore(str, str)
+         self._speech_synthesizers_combo.set_model(None)
+         model.clear()
+ 
++        # Show each synthesizer's name, e.g. the name of a Spiel provider rather than its
++        # D-Bus name, but keep its id for the settings.
+         available = self._manager.get_available_synthesizers()
+-        for synth_name in available:
+-            model.append([synth_name])
++        for synth_id in available:
++            model.append([self._manager.get_synthesizer_name(synth_id), synth_id])
+ 
+         self._speech_synthesizers_combo.set_model(model)
+ 
+@@ -630,7 +632,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
+         found = False
+         selected_synth = None
+         for i, row in enumerate(model):
+-            if row[0] == current:
++            if row[1] == current:
+                 self._speech_synthesizers_combo.set_active(i)
+                 selected_synth = current
+                 found = True
+@@ -640,7 +642,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
+             self._speech_synthesizers_combo.set_active(0)
+             tree_iter = model.get_iter_first()
+             if tree_iter:
+-                selected_synth = model.get_value(tree_iter, 0)
++                selected_synth = model.get_value(tree_iter, 1)
+ 
+         if selected_synth:
+             self._manager.set_current_synthesizer(selected_synth)
+@@ -780,7 +782,7 @@ class VoicesPreferencesGrid(preferences_grid_base.PreferencesGridBase):
+ 
+         model = widget.get_model()
+         tree_iter = model.get_iter(active)
+-        synth_name = model.get_value(tree_iter, 0)
++        synth_name = model.get_value(tree_iter, 1)
+ 
+         # Without the override, script activation reverts
+         # the live module to the dconf value before the user has clicked save.
+diff --git a/src/orca/speechserver.py b/src/orca/speechserver.py
+index 3e8af82f4..20746830b 100644
+--- a/src/orca/speechserver.py
++++ b/src/orca/speechserver.py
+@@ -440,6 +440,11 @@ class SpeechServer:
+ 
+         return ()
+ 
++    def get_output_module_name(self, module_id: str) -> str:
++        """Returns the name to present for the output module module_id."""
++
++        return self._SERVER_NAMES.get(module_id, module_id)
++
+     def get_voice_families_for_language(
+         self,
+         language: str,
+diff --git a/tests/unit_tests/test_speech_manager.py b/tests/unit_tests/test_speech_manager.py
+index 20a0155ca..58ef2d4c5 100644
+--- a/tests/unit_tests/test_speech_manager.py
++++ b/tests/unit_tests/test_speech_manager.py
+@@ -784,6 +784,24 @@ class TestSpeechManager:
+         assert result is True
+         mock_server.set_output_module.assert_called_once_with("espeak")
+ 
++    def test_cycle_synthesizer_presents_name(self, test_context: OrcaTestContext) -> None:
++        """Test cycle_synthesizer presents the synthesizer's name rather than its id."""
++
++        mock_server = test_context.Mock()
++        mock_server.list_output_modules.return_value = ("org.espeak.Speech.Provider", "b")
++        mock_server.get_output_module.return_value = "b"
++        mock_server.get_output_module_name.return_value = "eSpeak NG"
++        essential_modules = self._setup_dependencies(test_context)
++        from orca.speech_manager import SpeechManager
++
++        manager = SpeechManager()
++        test_context.patch_object(manager, "_get_server", return_value=mock_server)
++        manager.cycle_synthesizer(script=test_context.Mock())
++        mock_server.set_output_module.assert_called_once_with("org.espeak.Speech.Provider")
++        mock_server.get_output_module_name.assert_called_once_with("org.espeak.Speech.Provider")
++        presenter = essential_modules["orca.presentation_manager"].get_manager.return_value
++        presenter.present_message.assert_called_once_with("eSpeak NG")
++
+     def test_get_voice_set_voice_falls_back_to_set_default(
+         self, test_context: OrcaTestContext
+     ) -> None:
+@@ -1453,6 +1471,33 @@ class TestVoicesPreferencesGridUI:
+         assert result["speech-server"] == "Spiel"
+         assert result["synthesizer"] == "Piper"
+ 
++    def test_synthesizers_show_names_and_keep_ids(self, test_context: OrcaTestContext) -> None:
++        """Test the synthesizer combo shows names but selects and saves ids."""
++
++        self._setup_dependencies(test_context)
++        from orca.speech_manager_preferences_grid import VoicesPreferencesGrid
++
++        names = {"default": "Default Synthesizer", "org.espeak.Speech.Provider": "eSpeak NG"}
++        rows: list[list[str]] = []
++        model = test_context.Mock()
++        model.append.side_effect = rows.append
++        model.__iter__ = lambda _self: iter(rows)
++        model.__len__ = lambda _self: len(rows)
++        model.__bool__ = lambda _self: True
++
++        grid_mock = test_context.Mock()
++        grid_mock._speech_synthesizers_combo.get_model.return_value = model
++        manager = grid_mock._manager
++        manager.get_available_synthesizers.return_value = list(names)
++        manager.get_synthesizer_name.side_effect = names.get
++        manager.get_current_synthesizer.return_value = "org.espeak.Speech.Provider"
++
++        VoicesPreferencesGrid._populate_speech_synthesizers(grid_mock)
++
++        assert rows == [list(item[::-1]) for item in names.items()]
++        grid_mock._speech_synthesizers_combo.set_active.assert_called_once_with(1)
++        manager.set_current_synthesizer.assert_called_once_with("org.espeak.Speech.Provider")
++
+ 
+ @pytest.mark.unit
+ class TestVoiceTypesPreferencesGridMatching:
+-- 
+2.43.0
+

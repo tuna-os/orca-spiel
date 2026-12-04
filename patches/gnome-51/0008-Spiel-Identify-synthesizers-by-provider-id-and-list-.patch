@@ -1,0 +1,160 @@
+From b90201ce1f9de17e607a85d9f035294674c9d507 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:02:50 +0000
+Subject: [PATCH 08/12] Spiel: Identify synthesizers by provider id, and list
+ them
+
+The synthesizer list (get_speech_servers()) and set_output_module() use
+each provider's well-known D-Bus name as its id, but get_output_module()
+returned the provider's display name and list_output_modules() was not
+implemented. As a result, the current synthesizer never matched any in
+the list: preferences always showed the first one, the CurrentSynthesizer
+D-Bus setter always reported failure, settings re-applied the synthesizer
+every time, and the cycle-synthesizer command did nothing.
+
+As with Speech Dispatcher's module names, make get_output_module() return
+the id, and implement list_output_modules() with the ids of the available
+providers. The display names remain available through get_info().
+
+Also create the shared speaker before checking whether a requested
+provider exists; otherwise creating the server for a provider before the
+default server always fell back to the default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              | 42 ++++++++++++++++++++++-------
+ tests/unit_tests/test_spiel.py | 48 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+), 10 deletions(-)
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index b247b32b1..6a369a7f3 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -334,7 +334,28 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+     # *** Instance methods ***
+ 
++    @classmethod
++    def _ensure_speaker(cls) -> None:
++        """Creates the speaker shared by all providers, if it does not exist yet."""
++
++        if not _SPIEL_AVAILABLE or SpeechServer.DEFAULT_SPEAKER is not None:
++            return
++
++        SpeechServer.DEFAULT_SPEAKER = Spiel.Speaker.new_sync(None)
++        SpeechServer.DEFAULT_SPEAKER.props.providers.connect(
++            "items-changed",
++            SpeechServer._update_providers,
++        )
++        SpeechServer._update_providers(SpeechServer.DEFAULT_SPEAKER.props.providers)
++
+     def __init__(self, server_id: str) -> None:
++        # The providers are only known once there is a speaker.
++        try:
++            SpeechServer._ensure_speaker()
++        except Exception as error:
++            tokens = ["ERROR: Spiel speaker could not be created:", error]
++            debug.print_tokens(debug.LEVEL_WARNING, tokens, True)
++
+         # The speechServerInfo setting is not connected to the speechServerFactory. As a result,
+         # the user's chosen server (synthesizer) might be from speech-dispatcher.
+         if (
+@@ -546,13 +567,7 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+     def _init(self) -> None:
+         # Maintain a speaker singleton for all providers
+-        if SpeechServer.DEFAULT_SPEAKER is None:
+-            SpeechServer.DEFAULT_SPEAKER = Spiel.Speaker.new_sync(None)
+-            SpeechServer.DEFAULT_SPEAKER.props.providers.connect(
+-                "items-changed",
+-                SpeechServer._update_providers,
+-            )
+-            SpeechServer._update_providers(SpeechServer.DEFAULT_SPEAKER.props.providers)
++        SpeechServer._ensure_speaker()
+ 
+         self._speaker = SpeechServer.DEFAULT_SPEAKER
+         self._current_voice_properties = {}
+@@ -959,12 +974,19 @@ class SpeechServer(speechserver.SpeechServer):
+         return candidates
+ 
+     def get_output_module(self) -> str:
+-        """Returns the output module associated with this speech server."""
++        """Returns the id of the provider this speech server is using."""
+ 
++        # Like Speech Dispatcher's module names, this must be an id set_output_module() and
++        # list_output_modules() understand; get_info() has the provider's display name.
+         if self._provider is not None:
+-            return self._provider.props.name
++            return self._provider.props.well_known_name
+ 
+-        return self._id
++        return ""
++
++    def list_output_modules(self) -> tuple[str, ...]:
++        """Returns the ids of the available providers."""
++
++        return tuple(SpeechServer._active_providers)
+ 
+     def set_output_module(self, module_id: str) -> None:
+         """Set the speech output module to the specified provider."""
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index 6a7ea8b7d..fedf595f5 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -517,3 +517,51 @@ def test_characters_are_escaped(spiel_server, character):
+     text = spoken(spiel_server)[-1].props.text
+     escaped = {"<": "&lt;", "&": "&amp;", ">": "&gt;"}[character]
+     assert f">{escaped}</say-as>" in text
++
++
++class ListModel(list):
++    """A list which, like a Gio.ListModel, can be connected to."""
++
++    def connect(self, *_args: Any) -> int:
++        return 1
++
++    def disconnect(self, _handler_id: int) -> None:
++        return
++
++
++def make_provider(well_known_name: str, name: str, voices: list[Any] | None = None) -> Any:
++    """Returns a stand-in for a Spiel.Provider."""
++
++    return SimpleNamespace(
++        props=SimpleNamespace(
++            name=name,
++            well_known_name=well_known_name,
++            voices=ListModel(voices if voices is not None else [make_voice()]),
++        ),
++    )
++
++
++@pytest.mark.unit
++def test_output_module_ids_round_trip(spiel_server, monkeypatch):
++    """The current synthesizer is reported with the id the synthesizer list and setter use."""
++
++    from orca import spiel
++
++    espeak = make_provider("org.espeak.Speech.Provider", "eSpeak NG")
++    piper = make_provider("ai.piper.Speech.Provider", "Piper")
++    providers = {p.props.well_known_name: p for p in (espeak, piper)}
++    monkeypatch.setattr(spiel.SpeechServer, "_active_providers", providers)
++    monkeypatch.setattr(spiel.SpeechServer, "_active_servers", {})
++    spiel_server._provider = espeak
++    spiel_server._id = espeak.props.well_known_name
++    monkeypatch.setattr(spiel_server, "update_voices", lambda *_args: None)
++
++    assert spiel_server.list_output_modules() == (
++        "org.espeak.Speech.Provider",
++        "ai.piper.Speech.Provider",
++    )
++    assert spiel_server.get_output_module() == "org.espeak.Speech.Provider"
++    spiel_server.set_output_module("ai.piper.Speech.Provider")
++    assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
++    spiel_server.set_output_module("not.a.Provider")
++    assert spiel_server.get_output_module() == "ai.piper.Speech.Provider"
+-- 
+2.43.0
+

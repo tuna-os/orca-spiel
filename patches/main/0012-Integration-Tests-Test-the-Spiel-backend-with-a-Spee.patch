@@ -1,0 +1,639 @@
+From c3528f6cc308aa3d40f06448024922e451be7cfa Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:12:57 +0000
+Subject: [PATCH 12/12] Integration Tests: Test the Spiel backend with a Speech
+ Provider
+
+The integration tests use a speech server which produces no audio, so
+neither Speech Dispatcher nor Spiel is exercised by them. The Spiel
+backend's behaviour depends on libspiel's signals and on the events a
+provider reports, which the unit tests can only imitate.
+
+So add a "spiel" suite which drives the backend through libspiel, against
+a mock Speech Provider on a private session bus. Like eSpeak's provider,
+the mock reports words as offsets into the text it is given, markup
+included, and it records what it is asked to synthesize. The tests cover
+what reaches the provider for the language, punctuation level, pitch
+range, and capitalization style; Say All progress and interruption; the
+synthesizer ids and names; the voice families; and the health check. The
+suite runs in-process, like the GSettings tests, and is skipped when Spiel
+is not installed.
+
+The test of SSML marks is expected to fail for now: libspiel's provider
+source posts each mark's name as "mark_name", but its speaker reads it
+from "name", so mark-reached is always emitted without one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ tests/README.md                               |   6 +
+ tests/integration_tests/spiel/__init__.py     |  20 +
+ .../spiel/mock_speech_provider.py             | 143 +++++++
+ .../spiel/test_spiel_backend.py               | 351 ++++++++++++++++++
+ tests/meson.build                             |  10 +-
+ 5 files changed, 526 insertions(+), 4 deletions(-)
+ create mode 100644 tests/integration_tests/spiel/__init__.py
+ create mode 100644 tests/integration_tests/spiel/mock_speech_provider.py
+ create mode 100644 tests/integration_tests/spiel/test_spiel_backend.py
+
+diff --git a/tests/README.md b/tests/README.md
+index 13f2a1a06..8d1fadae8 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -30,6 +30,9 @@ build of the version being tested.
+ * Document viewers and editors: Atril, LibreOffice Writer, and Papers.
+ * File managers: Caja, Dolphin, and Nautilus.
+ * Notifications: `notification-daemon` and `notify-send` (from libnotify).
++* The Spiel backend: Spiel and its SpeechProvider library, including their typelibs (e.g.
++  from building with `-Dspiel=true`), GStreamer's Good Plug-ins, and `dbus-daemon`. These
++  tests are skipped without them.
+ 
+ ## Running Tests
+ 
+@@ -68,6 +71,8 @@ Orca's tests are grouped into the following named suites:
+     * "web": all web-content tests (both Chromium and Firefox)
+     * "chromium": for web content using Chrome (beta preferred) or Chromium
+     * "gecko": for web content using Firefox (Nightly preferred)
++    * "spiel": the Spiel speech backend, using libspiel and a mock Speech Provider on a
++      private session bus
+ 
+ Coverage for additional widgets and applications is in progress.
+ 
+@@ -152,6 +157,7 @@ Look for a related test in the appropriate directory under
+ * `writer/`: LibreOffice Writer tests
+ * `file_manager/`: file-manager tests for Caja, Nautilus, and Dolphin
+ * `web/`: web-content tests shared between Chromium and Firefox
++* `spiel/`: tests of the Spiel speech backend itself, rather than of presentation
+ 
+ Otherwise, create a file named `test_[feature].py` in that directory,
+ following similar existing tests. Suite selection determines the toolkit
+diff --git a/tests/integration_tests/spiel/__init__.py b/tests/integration_tests/spiel/__init__.py
+new file mode 100644
+index 000000000..ef4b673ca
+--- /dev/null
++++ b/tests/integration_tests/spiel/__init__.py
+@@ -0,0 +1,20 @@
++# Orca
++#
++# Copyright 2026 James Reilly
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++"""Integration tests for the Spiel speech backend."""
+diff --git a/tests/integration_tests/spiel/mock_speech_provider.py b/tests/integration_tests/spiel/mock_speech_provider.py
+new file mode 100644
+index 000000000..d3d6f6b17
+--- /dev/null
++++ b/tests/integration_tests/spiel/mock_speech_provider.py
+@@ -0,0 +1,143 @@
++# Orca
++#
++# Copyright 2026 James Reilly
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++"""A Speech Provider which records what it is asked to say, for testing the Spiel backend.
++
++Usage: mock_speech_provider.py LOG_FILE
++
++It owns org.gnome.Orca.Test.Speech.Provider on the session bus. Each Synthesize() call is
++appended to LOG_FILE as a line of JSON. The audio is silence, 20 ms per word, and, like
++eSpeak's provider, word events are character offsets into the text as given, markup
++included. The "marks" voice instead reports the SSML marks it is given.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++import sys
++import threading
++
++import gi
++
++gi.require_version("SpeechProvider", "1.0")
++from gi.repository import Gio, GLib, SpeechProvider
++
++NAME = "org.gnome.Orca.Test.Speech.Provider"
++PATH = "/org/gnome/Orca/Test/Speech/Provider"
++RATE = 22050
++FORMAT = f"audio/x-spiel,format=S16LE,channels=1,rate={RATE}"
++WORD_AUDIO = b"\0\0" * (RATE // 50)
++
++Feature = SpeechProvider.VoiceFeature
++ESPEAK_LIKE = (
++    Feature.EVENTS_WORD
++    | Feature.EVENTS_SENTENCE
++    | Feature.SSML_SAY_AS_CHARACTERS
++    | Feature.SSML_SAY_AS_CHARACTERS_GLYPHS
++    | Feature.SSML_PROSODY
++)
++VOICES = [
++    ("Multilingual", "multi", FORMAT, int(ESPEAK_LIKE), ["de", "en", "en-gb", "en-us", "fr"]),
++    ("Marks", "marks", FORMAT, int(Feature.EVENTS_SSML_MARK), ["en"]),
++    ("Plain", "plain", FORMAT, int(Feature.EVENTS_WORD), ["en", "it"]),
++]
++
++INTERFACE = """
++<node>
++  <interface name="org.freedesktop.Speech.Provider">
++    <method name="Synthesize">
++      <arg direction="in" type="h" name="pipe_fd"/>
++      <arg direction="in" type="s" name="text"/>
++      <arg direction="in" type="s" name="voice_id"/>
++      <arg direction="in" type="d" name="pitch"/>
++      <arg direction="in" type="d" name="rate"/>
++      <arg direction="in" type="b" name="is_ssml"/>
++      <arg direction="in" type="s" name="language"/>
++    </method>
++    <property name="Voices" type="a(ssstas)" access="read"/>
++    <property name="Name" type="s" access="read"/>
++  </interface>
++</node>
++"""
++
++_MARKUP = re.compile(r"<[^>]*>")
++_MARK = re.compile(r'<mark name="([^"]*)"\s*/>')
++
++
++def _words(text: str, is_ssml: bool) -> list[tuple[int, int]]:
++    """Returns the offsets of the words in text, skipping markup if it is SSML."""
++
++    hidden = _MARKUP.sub(lambda match: " " * len(match.group()), text) if is_ssml else text
++    return [(match.start(), match.end()) for match in re.finditer(r"\S+", hidden)]
++
++
++def _synthesize(fd: int, text: str, voice_id: str, is_ssml: bool) -> None:
++    writer = SpeechProvider.StreamWriter.new(fd)
++    writer.send_stream_header()
++    if voice_id == "marks":
++        for match in _MARK.finditer(text):
++            writer.send_event(SpeechProvider.EventType.MARK, 0, 0, match.group(1))
++            writer.send_audio(WORD_AUDIO)
++    else:
++        for start, end in _words(text, is_ssml):
++            writer.send_event(SpeechProvider.EventType.WORD, start, end, "")
++            writer.send_audio(WORD_AUDIO)
++    writer.close()
++
++
++def main() -> None:
++    """Serves the provider until killed."""
++
++    log = open(sys.argv[1], "a", encoding="utf-8")  # noqa: SIM115
++    node = Gio.DBusNodeInfo.new_for_xml(INTERFACE)
++
++    def on_method_call(_connection, _sender, _path, _iface, method, params, invocation):
++        if method != "Synthesize":
++            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
++            return
++        handle, text, voice_id, pitch, rate, is_ssml, language = params.unpack()
++        fd = invocation.get_message().get_unix_fd_list().get(handle)
++        record = {
++            "text": text,
++            "voice": voice_id,
++            "pitch": pitch,
++            "rate": rate,
++            "is_ssml": is_ssml,
++            "language": language,
++        }
++        log.write(json.dumps(record) + "\n")
++        log.flush()
++        threading.Thread(target=_synthesize, args=(fd, text, voice_id, is_ssml)).start()
++        invocation.return_value(None)
++
++    def on_get_property(_connection, _sender, _path, _iface, name):
++        if name == "Name":
++            return GLib.Variant("s", "Orca Test Provider")
++        return GLib.Variant("a(ssstas)", VOICES)
++
++    def on_bus_acquired(connection, _name):
++        connection.register_object(PATH, node.interfaces[0], on_method_call, on_get_property)
++
++    Gio.bus_own_name(Gio.BusType.SESSION, NAME, 0, on_bus_acquired, None, None)
++    GLib.MainLoop().run()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/integration_tests/spiel/test_spiel_backend.py b/tests/integration_tests/spiel/test_spiel_backend.py
+new file mode 100644
+index 000000000..0c80de6e9
+--- /dev/null
++++ b/tests/integration_tests/spiel/test_spiel_backend.py
+@@ -0,0 +1,351 @@
++# Orca
++#
++# Copyright 2026 James Reilly
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++# pylint: disable=import-outside-toplevel,protected-access,redefined-outer-name
++
++"""Tests the Spiel backend with libspiel and a Speech Provider on a private session bus."""
++
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import signal
++import subprocess
++import sys
++import tempfile
++import time
++from pathlib import Path
++from typing import TYPE_CHECKING, Any
++
++import gi
++import pytest
++
++from tests.integration_tests.gsettings_fixtures import _inject_generated_module_stubs
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Iterator
++
++gi.require_version("Gst", "1.0")
++from gi.repository import Gio, GLib, Gst
++
++Gst.init(None)
++
++
++def _missing_requirement() -> str:
++    """Returns why these tests cannot run here, or an empty string if they can."""
++
++    try:
++        gi.require_version("Spiel", "1.0")
++        gi.require_version("SpeechProvider", "1.0")
++    except ValueError as error:
++        return f"Spiel is not installed: {error}"
++    if shutil.which("dbus-daemon") is None:
++        return "dbus-daemon is not installed"
++    if Gst.ElementFactory.find("autoaudiosink") is None:
++        # libspiel creates its speaker with this sink, even if it is replaced.
++        return "GStreamer's autoaudiosink (Good Plug-ins) is not installed"
++    return ""
++
++
++# Skipping the tests, rather than the module, lets the test run exit successfully.
++_MISSING = _missing_requirement()
++pytestmark = pytest.mark.skipif(bool(_MISSING), reason=_MISSING)
++
++PROVIDER = "org.gnome.Orca.Test.Speech.Provider"
++BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
++ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
++<busconfig>
++  <type>session</type>
++  <listen>unix:dir={directory}</listen>
++  <auth>EXTERNAL</auth>
++  <policy context="default">
++    <allow send_destination="*" eavesdrop="true"/>
++    <allow eavesdrop="true"/>
++    <allow own="*"/>
++  </policy>
++</busconfig>
++"""
++
++
++def wait_for(predicate: Callable[[], Any], timeout: float = 5.0) -> Any:
++    """Runs the main loop until predicate returns something truthy, or the timeout."""
++
++    context = GLib.MainContext.default()
++    end = time.monotonic() + timeout
++    while time.monotonic() < end:
++        while context.pending():
++            context.iteration(False)
++        if result := predicate():
++            return result
++        time.sleep(0.005)
++    return predicate()
++
++
++@pytest.fixture(scope="module")
++def provider_log() -> Iterator[Path]:
++    """Starts a private session bus with the mock provider; yields the provider's log."""
++
++    directory = Path(tempfile.mkdtemp(prefix="orca-spiel-"))
++    config = directory / "bus.conf"
++    config.write_text(BUS_CONFIG.format(directory=directory), encoding="utf-8")
++    daemon = subprocess.Popen(
++        ["dbus-daemon", "--nofork", "--print-address=1", f"--config-file={config}"],
++        stdout=subprocess.PIPE,
++        text=True,
++    )
++    assert daemon.stdout is not None
++    os.environ["DBUS_SESSION_BUS_ADDRESS"] = daemon.stdout.readline().strip()
++    log = directory / "provider.log"
++    provider = subprocess.Popen(
++        [sys.executable, str(Path(__file__).with_name("mock_speech_provider.py")), str(log)],
++    )
++    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
++
++    def has_owner() -> bool:
++        reply = bus.call_sync(
++            "org.freedesktop.DBus",
++            "/org/freedesktop/DBus",
++            "org.freedesktop.DBus",
++            "NameHasOwner",
++            GLib.Variant("(s)", (PROVIDER,)),
++            None,
++            Gio.DBusCallFlags.NONE,
++            -1,
++            None,
++        )
++        return bool(reply.unpack()[0])
++
++    assert wait_for(has_owner, 10), "The mock provider did not start"
++    yield log
++    provider.kill()
++    daemon.kill()
++    provider.wait()
++    daemon.wait()
++    shutil.rmtree(directory, ignore_errors=True)
++
++
++@pytest.fixture
++def server(provider_log: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
++    """Returns the default Spiel server, speaking to a sink which plays in real time."""
++
++    _inject_generated_module_stubs()
++    from orca import speechserver, spiel
++
++    monkeypatch.setattr(spiel.SpeechServer, "DEFAULT_SPEAKER", None)
++    monkeypatch.setattr(spiel.SpeechServer, "_active_providers", {})
++    monkeypatch.setattr(speechserver.SpeechServer, "_active_servers", {})
++    instance = spiel.SpeechServer.get_speech_server()
++    assert instance is not None
++    sink = Gst.ElementFactory.make("fakesink")
++    sink.props.sync = True
++    spiel.SpeechServer.DEFAULT_SPEAKER.props.sink = sink
++    provider_log.write_text("", encoding="utf-8")
++    yield instance
++    instance.stop()
++    wait_for(lambda: not spiel.SpeechServer.DEFAULT_SPEAKER.props.speaking, 2)
++    instance.shutdown()
++
++
++def requests(log: Path, count: int = 1) -> list[dict[str, Any]]:
++    """Waits for the provider to have been asked to synthesize count times."""
++
++    def read() -> list[dict[str, Any]]:
++        lines = log.read_text(encoding="utf-8").splitlines()
++        return [json.loads(line) for line in lines] if len(lines) >= count else []
++
++    result = wait_for(read)
++    assert result, f"The provider got fewer than {count} requests"
++    return result
++
++
++def family(name: str = "Multilingual", lang: str = "en", dialect: str = "") -> dict[str, Any]:
++    """Returns an ACSS with the given voice family."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import VoiceFamily
++
++    return ACSS(
++        {
++            ACSS.FAMILY: VoiceFamily(
++                {VoiceFamily.NAME: name, VoiceFamily.LANG: lang, VoiceFamily.DIALECT: dialect},
++            ),
++        },
++    )
++
++
++@pytest.mark.parametrize(
++    ("lang", "dialect", "expected_voice", "expected_language"),
++    [("fr", "", "multi", "fr"), ("en", "gb", "multi", "en-gb"), ("it", "", "plain", "it")],
++)
++def test_language_reaches_provider(
++    server, provider_log, lang, dialect, expected_voice, expected_language
++):
++    """The voice and language chosen for a family are what the provider is asked to use."""
++
++    server.speak("Bonjour tout le monde", family(name="", lang=lang, dialect=dialect))
++    request = requests(provider_log)[-1]
++    assert (request["voice"], request["language"]) == (expected_voice, expected_language)
++
++
++@pytest.mark.parametrize(
++    ("level", "expected"),
++    [
++        ("none", "user example com"),
++        ("some", 'user <say-as interpret-as="characters">@</say-as> example'),
++        ("all", 'com <say-as interpret-as="characters">.</say-as> </speak>'),
++    ],
++)
++def test_punctuation_level_reaches_provider(server, provider_log, level, expected):
++    """The provider gets the text as Speech Dispatcher's symbol pre-processing would make it."""
++
++    from orca.speechserver import PunctuationStyle
++
++    server.update_punctuation_level(PunctuationStyle[level.upper()])
++    server.speak("Mail user@example.com.", family())
++    assert expected in requests(provider_log)[-1]["text"]
++
++
++def test_pitch_range_reaches_provider(server, provider_log):
++    """The pitch range is sent as SSML prosody."""
++
++    from orca.acss import ACSS
++
++    acss = family()
++    acss[ACSS.PITCH_RANGE] = 8.0
++    server.speak("Hello there", acss)
++    request = requests(provider_log)[-1]
++    assert request["is_ssml"]
++    assert '<prosody range="+60%">Hello there</prosody>' in request["text"]
++
++
++def test_capitalization_spell_reaches_provider(server, provider_log):
++    """The spell style says "capital" before the letter's name."""
++
++    from orca.speechserver import CapitalizationStyle
++
++    server.speak_character("Q", family(), CapitalizationStyle.SPELL)
++    text = requests(provider_log)[-1]["text"]
++    assert text.startswith("<speak>capital <say-as interpret-as=")
++    assert ">Q</say-as>" in text
++
++
++def run_say_all(server: Any, chunks: list[tuple[str, int]], acss: Any) -> list[tuple]:
++    """Runs Say All over chunks of (text, start offset) until it completes or stops."""
++
++    from orca.speechserver import SayAllContext
++
++    reports: list[tuple] = []
++
++    def callback(context: SayAllContext, progress_type: int) -> None:
++        reports.append((progress_type, context.current_offset, context.current_end_offset))
++
++    contexts = [SayAllContext(None, text, start, start + len(text)) for text, start in chunks]
++    server.say_all(iter((context, acss) for context in contexts), callback)
++    wait_for(lambda: sum(r[0] != SayAllContext.PROGRESS for r in reports) == len(chunks), 10)
++    return reports
++
++
++@pytest.mark.parametrize("pitch_range", [5.0, 9.0])
++def test_say_all_reports_word_offsets(server, provider_log, pitch_range):
++    """Say All progress follows the words spoken, in document offsets."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import PunctuationStyle, SayAllContext
++
++    server.update_punctuation_level(PunctuationStyle.SOME)
++    acss = family()
++    acss[ACSS.PITCH_RANGE] = pitch_range
++    reports = run_say_all(server, [("One two@three four.", 10), ("Five six", 30)], acss)
++    words = [(start, end) for kind, start, end in reports if end is not None]
++    # The provider reports the name of the "@" as a word of its own.
++    assert words == [(10, 13), (14, 17), (17, 18), (18, 23), (24, 29), (30, 34), (35, 38)]
++    completed = [r for r in reports if r[0] == SayAllContext.COMPLETED]
++    assert completed == [(SayAllContext.COMPLETED, 29, None), (SayAllContext.COMPLETED, 38, None)]
++    assert len(requests(provider_log, 2)) == 2
++
++
++@pytest.mark.xfail(
++    reason="libspiel reads a mark's name from 'name' but its source posts 'mark_name'",
++    strict=False,
++)
++def test_say_all_reports_marks(server):
++    """With a voice reporting SSML marks, progress comes from Orca's own marks."""
++
++    reports = run_say_all(server, [("alpha beta gamma", 100)], family(name="Marks"))
++    words = [(start, end) for _kind, start, end in reports if end is not None]
++    assert words == [(100, 105), (106, 110), (111, 116)]
++
++
++def test_stop_interrupts_say_all(server, provider_log):
++    """Stopping reports the interruption at the last word, and nothing more is spoken."""
++
++    from orca.speechserver import SayAllContext
++
++    text = " ".join(f"word{i}" for i in range(100))
++    reports: list[tuple] = []
++
++    def callback(context: SayAllContext, progress_type: int) -> None:
++        reports.append((progress_type, context.current_offset))
++
++    contexts = [SayAllContext(None, text, 0, len(text)), SayAllContext(None, "next", 600, 604)]
++    server.say_all(iter((context, family()) for context in contexts), callback)
++    assert wait_for(lambda: len(reports) > 5)
++    server.stop()
++    assert wait_for(lambda: reports[-1][0] == SayAllContext.INTERRUPTED)
++    assert 0 < reports[-1][1] < len(text)
++    wait_for(lambda: False, 0.3)
++    assert len(requests(provider_log)) == 1
++
++
++def test_synthesizers(server):
++    """The provider is listed by id, reported as current, and has a name to present."""
++
++    assert PROVIDER in server.list_output_modules()
++    assert server.get_output_module() == PROVIDER
++    assert server.get_output_module_name(PROVIDER) == "Orca Test Provider"
++    servers = server.get_speech_servers()
++    assert [s.get_info() for s in servers][-1] == ["Orca Test Provider", PROVIDER]
++
++
++def test_voice_families(server):
++    """Each voice is offered for each of its languages."""
++
++    families = {(f["name"], f["lang"], f["dialect"]) for f in server.get_voice_families()}
++    assert {
++        ("Multilingual", "fr", ""),
++        ("Multilingual", "en", "gb"),
++        ("Plain", "it", ""),
++    } <= families
++    assert [voice[0] for voice in server.get_voice_families_for_language("it")] == ["Plain"]
++
++
++def test_is_responsive(server):
++    """A stopped provider is reported as not responsive within the timeout."""
++
++    pid = int(subprocess.check_output(["pgrep", "-f", "mock_speech_provider.py"]).split()[0])
++    assert server.is_responsive()
++    os.kill(pid, signal.SIGSTOP)
++    try:
++        start = time.monotonic()
++        assert not server.is_responsive(timeout=0.5)
++        assert time.monotonic() - start < 2
++    finally:
++        os.kill(pid, signal.SIGCONT)
++    assert server.is_responsive()
+diff --git a/tests/meson.build b/tests/meson.build
+index 62f4e0f30..952ca7d0f 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -131,6 +131,7 @@ orca_integration_tests = {
+   'caja': ['integration_tests/file_manager/test_caja.py'],
+   'dolphin': ['integration_tests/file_manager/test_dolphin.py'],
+   'nautilus': ['integration_tests/file_manager/test_nautilus.py'],
++  'spiel': ['integration_tests/spiel/test_spiel_backend.py'],
+   'writer': [
+     'integration_tests/writer/test_writer_caret_navigation.py',
+     'integration_tests/writer/test_writer_inline_objects.py',
+@@ -440,16 +441,17 @@ foreach group, test_files : orca_integration_tests
+       ]
+         continue
+       endif
+-      is_gsettings = test_name == 'test_gsettings'
++      # These run in-process, without a desktop or an Orca of their own.
++      in_process = test_name in ['test_gsettings', 'test_spiel_backend']
+       test_timeout = test_timeouts.get(test_name, 120)
+       test(
+         test_name + suffix,
+-        is_gsettings ? python : integration_wrapper,
+-        args: is_gsettings ? ['-m', 'tests.integration_retry', files(test_file)] : [files(test_file)] + app_args,
++        in_process ? python : integration_wrapper,
++        args: in_process ? ['-m', 'tests.integration_retry', files(test_file)] : [files(test_file)] + app_args,
+         env: test_env,
+         suite: suites,
+         timeout: test_timeout,
+-        is_parallel: is_gsettings,
++        is_parallel: in_process,
+       )
+     endforeach
+   endforeach
+-- 
+2.43.0
+

@@ -1,0 +1,321 @@
+From 18844445de7dc02392dccc342e12ef840af28931 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:07:19 +0000
+Subject: [PATCH 11/12] Spiel: Choose voices by language, then name, and do it
+ quickly
+
+eSpeak's Speech Provider offers each of its ~200 voices in each of its
+~150 languages. Choosing the voice for an utterance walked through every
+language of every voice, which took over 3 ms when the family was the
+default voice, twice per key echo. Building the voice profiles concatenated
+tuples, which is quadratic: 0.7 s each time the voices were updated,
+including at startup and when switching providers.
+
+So index the voices by name and language when they change, and build the
+profiles as a list. This brings voice selection down to microseconds and
+the update to under 20 ms.
+
+Also make the choice match Speech Dispatcher, which sets the language and
+then the synthesis voice for each utterance: use the named voice if it
+speaks the language, otherwise the first voice that does, otherwise the
+named voice. Previously a family without a name always got the first
+voice whatever the language, which matters for providers such as Piper,
+whose voices each speak one language. And stop the voice set through
+set_voice_family() from overriding every utterance's family, which
+prevented the voice types and automatic language switching from applying;
+the speech manager already updates the default voice's family. As with
+Speech Dispatcher, get_voice_family() now reports the voice and language
+which were last used.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              | 119 +++++++++++++++++++++------------
+ tests/unit_tests/test_spiel.py |  74 ++++++++++++++++++++
+ 2 files changed, 149 insertions(+), 44 deletions(-)
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index 0aac24347..3d5f45b42 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -265,6 +265,34 @@ class _SSMLBuilder:
+         return source_start, max(source_start, min(source_end, offsets[last]))
+ 
+ 
++class _VoiceIndex:
++    """The voices of a provider, by name and by language."""
++
++    def __init__(self, voices: Any) -> None:
++        self.voices = voices
++        self.by_name: dict[str, list[Any]] = {}
++        self._by_language: dict[str, list[Any]] = {}
++        for voice in voices:
++            self.by_name.setdefault(voice.props.name, []).append(voice)
++            seen: set[str] = set()
++            for language in voice.props.languages:
++                tag = language.lower().replace("_", "-")
++                # A voice for a dialect is also a voice for the language.
++                for key in (tag, "*" + tag.partition("-")[0]):
++                    if key not in seen:
++                        seen.add(key)
++                        self._by_language.setdefault(key, []).append(voice)
++
++    def for_language(self, language: str, dialect: str) -> list[Any]:
++        """Returns the voices for language-dialect, or else for language, in provider order."""
++
++        if not language:
++            return []
++        if dialect and (voices := self._by_language.get(f"{language}-{dialect}")):
++            return voices
++        return self._by_language.get(language) or self._by_language.get("*" + language, [])
++
++
+ class SpeechServer(speechserver.SpeechServer):
+     """Spiel speech server for Orca."""
+ 
+@@ -273,6 +301,8 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+     DEFAULT_SPEAKER: Any = None
+ 
++    _voice_index: _VoiceIndex | None = None
++
+     # A short click, like eSpeak's capitals sound which Speech Dispatcher's "icon" uses.
+     _CAPITALIZATION_ICON_DURATION: ClassVar[float] = 0.03
+     _CAPITALIZATION_ICON_FREQUENCY: ClassVar[int] = 1600
+@@ -324,12 +354,15 @@ class SpeechServer(speechserver.SpeechServer):
+         tokens = ["SPIEL: Updating voices for provider", self._id, ", got", len(voices), "voices"]
+         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+ 
+-        voice_profiles: tuple[tuple[str, str, None], ...] = ()
+-        for voice in voices:
+-            for language in voice.props.languages:
+-                voice_profiles += ((voice.props.name, language, None),)
+-
+-        self._current_voice_profiles = voice_profiles
++        # Providers such as eSpeak offer each of their many voices in each of their many
++        # languages, so this can be tens of thousands of profiles.
++        voice_profiles = [
++            (voice.props.name, language, None)
++            for voice in voices
++            for language in voice.props.languages
++        ]
++        self._current_voice_profiles = tuple(voice_profiles)
++        self._voice_index = None
+         tokens = ["SPIEL: Updated voice profiles:", len(voice_profiles), "profiles"]
+         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+ 
+@@ -372,6 +405,8 @@ class SpeechServer(speechserver.SpeechServer):
+         self._voices_id: int | None = None
+         self._default_voice_name: str = ""
+         self._current_voice: Any = None
++        self._voice_index = None
++        self._current_language: str = ""
+         self._current_capitalization_style: str = CapitalizationStyle.NONE.value
+         if not _SPIEL_AVAILABLE:
+             msg = "ERROR: Spiel is not available"
+@@ -461,12 +496,21 @@ class SpeechServer(speechserver.SpeechServer):
+                 return language
+         return same_language[0] if same_language else ""
+ 
++    def _get_voice_index(self, voices: Any) -> _VoiceIndex:
++        """Returns the index of voices, building it if voices changed."""
++
++        if self._voice_index is None or self._voice_index.voices is not voices:
++            self._voice_index = _VoiceIndex(voices)
++        return self._voice_index
++
+     def _get_voice(self, acss_family: VoiceFamily | None) -> Any:
+         """Return a Spiel voice for an ACSS family.
+ 
+-        If an exact match is not found the fallback will prioritize
+-        lang-dialect, then lang, and failing that anything available. This
+-        method may return None, in the rare case no voices are available.
++        Like Speech Dispatcher, which sets the language and then the synthesis voice, the
++        language comes first: the named voice is used if it speaks the language-dialect, or
++        else the language; otherwise the first voice which does. Failing that, the named
++        voice, or any voice. This method may return None, in the rare case no voices are
++        available.
+         """
+         # Use voices from the current provider, not all voices from the speaker
+         if self._provider is None or len(self._provider.props.voices) == 0:
+@@ -477,41 +521,23 @@ class SpeechServer(speechserver.SpeechServer):
+         if acss_family is None:
+             acss_family = VoiceFamily(None)
+         acss_name = acss_family.get(speechserver.VoiceFamily.NAME)
+-        acss_lang, acss_dialect = self._get_language_and_dialect(acss_family)
+-        accs_lang_dialect = f"{acss_lang}-{acss_dialect}"
++        if acss_name == self._default_voice_name:
++            acss_name = None
++        lang, dialect = self._normalized_language_and_dialect(
++            *self._get_language_and_dialect(acss_family)
++        )
+ 
+-        # If we have a tracked voice, prioritize it over ACSS family. This allows D-Bus voice
+-        # changes to take precedence.
+-        if self._current_voice:
+-            return self._current_voice
+-
+-        # If no specific voice family is requested, use first available voice.
+-        voices = self._provider.props.voices
+-        if not acss_name:
+-            return voices[0] if voices else None
+-
+-        fallback = voices[0]
+-        fallback_lang = None
+-        for voice in voices:
+-            # Prioritize the voice language, dialect and then family
+-            for language in voice.props.languages:
+-                [lang, _, dialect] = language.partition("-")
+-                if lang == acss_lang:
+-                    if fallback_lang not in [accs_lang_dialect, acss_lang]:
+-                        fallback = voice
+-                        fallback_lang = language
+-
+-                    if dialect == acss_dialect:
+-                        break
+-            else:
+-                # next voice
+-                continue
+-
+-            # Language and dialect are ensured, so a match here is perfect
+-            if acss_name in [self._default_voice_name, voice.props.name]:
++        index = self._get_voice_index(self._provider.props.voices)
++        candidates = index.for_language(lang, dialect)
++        named = index.by_name.get(acss_name, []) if acss_name else []
++        for voice in named:
++            if not candidates or voice in candidates:
+                 return voice
+-
+-        return fallback
++        if candidates:
++            return candidates[0]
++        if named:
++            return named[0]
++        return self._provider.props.voices[0]
+ 
+     def _debug_spiel_values(self, prefix: str = "") -> None:
+         if debug.debugLevel > debug.LEVEL_INFO:
+@@ -646,15 +672,20 @@ class SpeechServer(speechserver.SpeechServer):
+             )
+             text, is_ssml, offsets = builder.build()
+ 
++        language = self._get_utterance_language(voice, family)
+         utterance = Spiel.Utterance(
+             text=text,
+             pitch=pitch,
+             rate=rate,
+             volume=volume,
+             voice=voice,
+-            language=self._get_utterance_language(voice, family),
++            language=language,
+             is_ssml=is_ssml,
+         )
++        # Like Speech Dispatcher's current synthesis voice and language, this is what was
++        # last used.
++        self._current_voice = voice
++        self._current_language = language
+         return utterance, offsets
+ 
+     def _speak_utterance(self, utterance: Any, acss: ACSS) -> None:
+@@ -1082,7 +1113,7 @@ class SpeechServer(speechserver.SpeechServer):
+             if self._current_voice:
+                 voice_name = self._current_voice.props.name
+                 languages = self._current_voice.props.languages
+-                language = languages[0] if languages else ""
++                language = self._current_language or (languages[0] if languages else "")
+             else:
+                 voice_name = self._default_voice_name or "spiel-default"
+         except (AttributeError, IndexError):
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index 88e09afa8..6ebb607a3 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -143,6 +143,9 @@ def spiel_server(spiel_module, monkeypatch):
+         ),
+     )
+     server._current_voice = None
++    server._current_language = ""
++    server._voice_index = None
++    server._current_capitalization_style = "none"
+     server._current_voice_profiles = ()
+     server._voices_id = None
+     server._default_voice_name = "Example default voice"
+@@ -591,3 +594,74 @@ def test_is_responsive_without_provider(spiel_server):
+ 
+     spiel_server._provider = None
+     assert not spiel_server.is_responsive()
++
++
++@pytest.fixture
++def piper_like_server(spiel_server):
++    """A server whose provider, like Piper, has one language per voice."""
++
++    spiel_server._provider.props.voices = [
++        make_voice("amy", ("en-us",)),
++        make_voice("alan", ("en-gb",)),
++        make_voice("thorsten", ("de-de",)),
++        make_voice("siwis", ("fr-fr",)),
++    ]
++    return spiel_server
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("name", "lang", "dialect", "expected"),
++    [
++        ("alan", "en", "gb", "alan"),
++        # The language comes first, as with Speech Dispatcher.
++        ("alan", "de", "", "thorsten"),
++        ("Example default voice", "fr", "", "siwis"),
++        ("", "en", "gb", "alan"),
++        ("", "en", "au", "amy"),
++        # No voice speaks the language; use the named one.
++        ("thorsten", "it", "", "thorsten"),
++        ("", "it", "", "amy"),
++    ],
++)
++def test_voice_selection(piper_like_server, name, lang, dialect, expected):
++    """The voice for a family is chosen by language, then name."""
++
++    from orca.speechserver import VoiceFamily
++
++    family = VoiceFamily(
++        {VoiceFamily.NAME: name, VoiceFamily.LANG: lang, VoiceFamily.DIALECT: dialect},
++    )
++    assert piper_like_server._get_voice(family).props.name == expected
++
++
++@pytest.mark.unit
++def test_voice_family_applies_per_utterance(piper_like_server):
++    """Setting the voice does not stop voice types and language switching from applying."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import VoiceFamily
++
++    server = piper_like_server
++    server.set_voice_family(VoiceFamily({VoiceFamily.NAME: "alan", VoiceFamily.LANG: "en"}))
++    german = VoiceFamily({VoiceFamily.NAME: "", VoiceFamily.LANG: "de", VoiceFamily.DIALECT: ""})
++    server.speak("Guten Tag", ACSS({ACSS.FAMILY: german}))
++    assert spoken(server)[-1].props.voice.props.name == "thorsten"
++    family = server.get_voice_family()
++    assert (family[VoiceFamily.NAME], family[VoiceFamily.LANG]) == ("thorsten", "de")
++    assert family[VoiceFamily.DIALECT] == "de"
++
++
++@pytest.mark.unit
++def test_voice_index_follows_voice_changes(piper_like_server):
++    """A change in the provider's voices is picked up."""
++
++    from orca.speechserver import VoiceFamily
++
++    server = piper_like_server
++    italian = VoiceFamily({VoiceFamily.NAME: "", VoiceFamily.LANG: "it", VoiceFamily.DIALECT: ""})
++    assert server._get_voice(italian).props.name == "amy"
++    server._provider.props.voices = [*server._provider.props.voices, make_voice("paola", ("it",))]
++    server.update_voices(server._provider.props.voices)
++    assert server._get_voice(italian).props.name == "paola"
++    assert ("paola", "it", None) in server._current_voice_profiles
+-- 
+2.43.0
+

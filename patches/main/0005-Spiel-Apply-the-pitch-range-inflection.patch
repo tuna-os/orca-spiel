@@ -1,0 +1,198 @@
+From 5d06367df549d284cbffaf32991175147998476a Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 02:53:16 +0000
+Subject: [PATCH 05/12] Spiel: Apply the pitch range (inflection)
+
+The voice settings and the increase/decrease inflection commands change
+the pitch range, which Speech Dispatcher applies with set_pitch_range().
+The Spiel backend ignored it, and the Speech Provider interface only takes
+a pitch and a rate.
+
+So, for voices which support SSML prosody, wrap the text in a prosody
+element whose range is a relative change in percent. We use the same
+-100..100 scale Speech Dispatcher's set_pitch_range() is given. eSpeak
+scales its default range by that percentage, so this results in the same
+eSpeak range parameter Speech Dispatcher's eSpeak module sets. The
+default range of 5.0 is no change, in which case the text is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              | 34 +++++++++++++++++++++---
+ tests/unit_tests/test_spiel.py | 47 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index 030d68541..6ae11eda6 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -63,9 +63,10 @@ class _SSMLBuilder:
+ 
+     _ESCAPES: ClassVar[dict[str, str]] = {"<": "&lt;", ">": "&gt;", "&": "&amp;"}
+ 
+-    def __init__(self, text: str, features: int) -> None:
++    def __init__(self, text: str, features: int, pitch_range: int = 0) -> None:
+         self._text = text
+         self._features = features
++        self._pitch_range = pitch_range
+         self._parts: list[str] = []
+         self._sources: list[int] = []
+ 
+@@ -75,7 +76,10 @@ class _SSMLBuilder:
+     def needs_markup(self) -> bool:
+         """Returns True if the text must be converted to SSML for this voice."""
+ 
+-        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK)
++        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK) or self._has_pitch_range()
++
++    def _has_pitch_range(self) -> bool:
++        return self._pitch_range != 0 and self._supports(Spiel.VoiceFeature.SSML_PROSODY)
+ 
+     def _append(self, string: str, source: int) -> None:
+         self._parts.append(string)
+@@ -97,10 +101,16 @@ class _SSMLBuilder:
+             word_ends = dict(SSML.get_word_offsets(text))
+ 
+         self._append("<speak>", 0)
++        if self._has_pitch_range():
++            # A relative change in percent, as in SSML 1.1. For eSpeak, whose default range
++            # is 50, this gives the same range Speech Dispatcher's eSpeak module sets.
++            self._append(f'<prosody range="{self._pitch_range:+d}%">', 0)
+         for i, character in enumerate(text):
+             if i in word_ends:
+                 self._append(f'<mark name="{i}:{word_ends[i]}"/>', i)
+             self._append_text(character, i)
++        if self._has_pitch_range():
++            self._append("</prosody>", len(text))
+         self._append("</speak>", len(text))
+         self._sources.append(len(text))
+         return "".join(self._parts), self._sources
+@@ -233,6 +243,11 @@ class SpeechServer(speechserver.SpeechServer):
+         pitch = acss_pitch / 5.0
+         return max(0.0, min(pitch, 2.0))
+ 
++    def _get_pitch_range(self, acss_pitch_range: float) -> int:
++        # The default 5.0 (0-10.0) is mapped to no change (-100%-+100%), the same
++        # mapping Speech Dispatcher uses for its pitch range (-100-100).
++        return int(20 * max(0, min(10, acss_pitch_range)) - 100)
++
+     def _get_volume(self, acss_volume: float) -> float:
+         # The default 5.0 (0-10.0) to Spiel's 1.0 (0-2.0)
+         volume = acss_volume / 10.0
+@@ -336,15 +351,19 @@ class SpeechServer(speechserver.SpeechServer):
+         try:
+             rate_val = self._get_rate(self._current_voice_properties.get(ACSS.RATE, 50.0))
+             pitch_val = self._get_pitch(self._current_voice_properties.get(ACSS.AVERAGE_PITCH, 5.0))
++            pitch_range_val = self._get_pitch_range(
++                self._current_voice_properties.get(ACSS.PITCH_RANGE, 5.0),
++            )
+             volume_val = self._get_volume(self._current_voice_properties.get(ACSS.GAIN, 5.0))
+             language = self._get_language(
+                 self._current_voice_properties.get(ACSS.FAMILY, VoiceFamily(None)),
+             )
+             rate = str(rate_val)
+             pitch = str(pitch_val)
++            pitch_range = f"{pitch_range_val:+d}%"
+             volume = str(volume_val)
+         except Exception:
+-            rate = pitch = volume = language = "(exception occurred)"
++            rate = pitch = pitch_range = volume = language = "(exception occurred)"
+ 
+         family = self._current_voice_properties.get(ACSS.FAMILY)
+ 
+@@ -357,6 +376,8 @@ class SpeechServer(speechserver.SpeechServer):
+             self._current_voice_properties.get(ACSS.RATE),
+             ", pitch",
+             self._current_voice_properties.get(ACSS.AVERAGE_PITCH),
++            ", pitch-range",
++            self._current_voice_properties.get(ACSS.PITCH_RANGE),
+             ", volume",
+             self._current_voice_properties.get(ACSS.GAIN),
+             ", language",
+@@ -367,6 +388,8 @@ class SpeechServer(speechserver.SpeechServer):
+             rate,
+             ", pitch",
+             pitch,
++            ", pitch-range",
++            pitch_range,
+             ", volume",
+             volume,
+             ", language",
+@@ -439,6 +462,9 @@ class SpeechServer(speechserver.SpeechServer):
+         pitch = self._get_pitch(acss.get(ACSS.AVERAGE_PITCH, default.get(ACSS.AVERAGE_PITCH, 5.0)))
+         rate = self._get_rate(acss.get(ACSS.RATE, default.get(ACSS.RATE, 50)))
+         volume = self._get_volume(acss.get(ACSS.GAIN, default.get(ACSS.GAIN, 5.0)))
++        pitch_range = self._get_pitch_range(
++            acss.get(ACSS.PITCH_RANGE, default.get(ACSS.PITCH_RANGE, 5.0)),
++        )
+         family = acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None)))
+         voice = self._get_voice(family)
+ 
+@@ -449,7 +475,7 @@ class SpeechServer(speechserver.SpeechServer):
+         is_ssml = text.startswith("<speak>") and text.endswith("</speak>")
+         offsets = None
+         if not is_ssml:
+-            builder = _SSMLBuilder(text, voice.props.features)
++            builder = _SSMLBuilder(text, voice.props.features, pitch_range)
+             if builder.needs_markup():
+                 text, offsets = builder.build()
+                 is_ssml = True
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index 9de252711..61ac291d8 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -285,3 +285,50 @@ def test_ssml_offsets_map_back_to_text(spiel_module, ssml_range, expected):
+     ssml, offsets = builder.build()
+     assert ssml == "<speak>a &lt; b</speak>"
+     assert spiel._SSMLBuilder.to_source_range(offsets, *ssml_range) == expected
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("pitch_range", "expected"),
++    [
++        (5.0, "Hello world"),
++        (10.0, '<speak><prosody range="+100%">Hello world</prosody></speak>'),
++        (0.0, '<speak><prosody range="-100%">Hello world</prosody></speak>'),
++        (7.5, '<speak><prosody range="+50%">Hello world</prosody></speak>'),
++    ],
++)
++def test_pitch_range_uses_prosody(spiel_server, pitch_range, expected):
++    """Pitch range maps to the same -100..100 scale as Speech Dispatcher's set_pitch_range()."""
++
++    from orca.acss import ACSS
++
++    spiel_server.speak("Hello world", ACSS({ACSS.PITCH_RANGE: pitch_range}))
++    utterance = spoken(spiel_server)[-1]
++    assert utterance.props.text == expected
++    assert utterance.props.is_ssml == (pitch_range != 5.0)
++
++
++@pytest.mark.unit
++def test_pitch_range_needs_prosody_support(spiel_server):
++    """Voices which cannot do SSML prosody are given the plain text."""
++
++    from orca.acss import ACSS
++
++    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
++    spiel_server.speak("Hello world", ACSS({ACSS.PITCH_RANGE: 9.0}))
++    assert spoken(spiel_server)[-1].props.text == "Hello world"
++
++
++@pytest.mark.unit
++def test_pitch_range_keeps_say_all_offsets(spiel_server):
++    """Word offsets in the prosody-wrapped text still map back to the plain text."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import SayAllContext
++
++    spiel_server.set_default_voice({ACSS.PITCH_RANGE: 10.0})
++    reports = say_all(spiel_server, [("Hello world", 20)])
++    utterance = spoken(spiel_server)[0]
++    start = utterance.props.text.index("world")
++    spiel_server._speaker.emit("word-started", utterance, start, start + 5)
++    assert reports == [(SayAllContext.PROGRESS, 26, 31)]
+-- 
+2.43.0
+

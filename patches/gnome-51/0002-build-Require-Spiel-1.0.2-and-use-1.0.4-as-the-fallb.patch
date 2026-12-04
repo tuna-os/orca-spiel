@@ -1,0 +1,46 @@
+From 3a0f2d17b0415bddb737feaa74e0326a6a974eb9 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:12:06 +0000
+Subject: [PATCH 02/12] build: Require Spiel 1.0.2, and use 1.0.4 as the
+ fallback
+
+Spiel 1.0.1 never passes the utterance's language to the provider; it
+always sends an empty string, so providers which speak several languages
+use their default one. This was fixed in Spiel 1.0.2. Require that, and
+update the fallback to the current release, 1.0.4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ meson.build            | 2 +-
+ subprojects/spiel.wrap | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 589b1dd48..64abc60ec 100644
+--- a/meson.build
++++ b/meson.build
+@@ -104,7 +104,7 @@ endif
+ # Experimental (checked via pkg-config)
+ if get_option('spiel')
+   dependency('spiel-1.0',
+-            version: '>= 1.0.1',
++            version: '>= 1.0.2',
+            fallback: ['spiel', 'spiel_lib_dep'],
+     default_options: [
+       'docs=false',
+diff --git a/subprojects/spiel.wrap b/subprojects/spiel.wrap
+index 2f368b28b..1092c5125 100644
+--- a/subprojects/spiel.wrap
++++ b/subprojects/spiel.wrap
+@@ -1,5 +1,5 @@
+ [wrap-git]
+ directory=spiel
+ url=https://github.com/project-spiel/libspiel.git
+-revision=SPIEL_1_0_1
++revision=SPIEL_1_0_4
+ depth=1
+-- 
+2.43.0
+

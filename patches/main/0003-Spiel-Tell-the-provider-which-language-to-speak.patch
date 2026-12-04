@@ -1,0 +1,274 @@
+From 10e120df42ddd546f4e1c1147eb32c3ffb0fe181 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 02:49:53 +0000
+Subject: [PATCH 03/12] Spiel: Tell the provider which language to speak
+
+Spiel.Utterance has a language property, but we never set it. Providers
+which offer each voice in many languages, such as eSpeak, use it to pick
+the pronunciation rules; without it they fall back to their default
+language. As a result, text in other languages, including text from
+automatic language switching, was being read with English rules.
+
+Set the utterance language from the voice family, matching what Speech
+Dispatcher's set_language() does: prefer an exact language-dialect match
+among the voice's languages, then the language alone, then any dialect of
+that language.
+
+Also stop _get_language() from returning a trailing "-" when there is no
+dialect.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              |  39 +++++++-
+ tests/meson.build              |   1 +
+ tests/unit_tests/test_spiel.py | 158 +++++++++++++++++++++++++++++++++
+ 3 files changed, 197 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit_tests/test_spiel.py
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index e4957ce15..3825c16a1 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -169,8 +169,43 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+     def _get_language(self, acss_family: VoiceFamily | None) -> str:
+         lang, dialect = self._get_language_and_dialect(acss_family)
++        if not dialect:
++            return lang
+         return lang + "-" + dialect
+ 
++    def _get_utterance_language(self, voice: Any, acss_family: VoiceFamily | None) -> str:
++        """Returns the language voice should speak, preferring the one acss_family asks for.
++
++        Providers such as eSpeak offer each voice in many languages and use the utterance's
++        language to choose the pronunciation rules. Without it, they fall back to their own
++        default language. Like Speech Dispatcher's set_language(), this prefers an exact
++        language-dialect match, then the language alone, then any dialect of the language.
++        """
++
++        lang, dialect = self._normalized_language_and_dialect(
++            *self._get_language_and_dialect(acss_family)
++        )
++        if not lang:
++            return ""
++
++        languages = list(voice.props.languages)
++        if not languages:
++            return self._get_language(acss_family)
++
++        wanted = f"{lang}-{dialect}" if dialect else lang
++        same_language = []
++        for language in languages:
++            normalized = language.lower().replace("_", "-")
++            if normalized == wanted:
++                return language
++            if normalized == lang or normalized.startswith(f"{lang}-"):
++                same_language.append(language)
++
++        for language in same_language:
++            if language.lower() == lang:
++                return language
++        return same_language[0] if same_language else ""
++
+     def _get_voice(self, acss_family: VoiceFamily | None) -> Any:
+         """Return a Spiel voice for an ACSS family.
+ 
+@@ -321,7 +356,8 @@ class SpeechServer(speechserver.SpeechServer):
+         pitch = self._get_pitch(acss.get(ACSS.AVERAGE_PITCH, default.get(ACSS.AVERAGE_PITCH, 5.0)))
+         rate = self._get_rate(acss.get(ACSS.RATE, default.get(ACSS.RATE, 50)))
+         volume = self._get_volume(acss.get(ACSS.GAIN, default.get(ACSS.GAIN, 5.0)))
+-        voice = self._get_voice(acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None))))
++        family = acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None)))
++        voice = self._get_voice(family)
+ 
+         if voice is None:
+             debug.print_message(debug.LEVEL_WARNING, "No available voices", True)
+@@ -340,6 +376,7 @@ class SpeechServer(speechserver.SpeechServer):
+             rate=rate,
+             volume=volume,
+             voice=voice,
++            language=self._get_utterance_language(voice, family),
+             is_ssml=is_ssml,
+         )
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index 3767735e4..62f4e0f30 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -87,6 +87,7 @@ unit_tests = [
+   'unit_tests/test_speech_presenter.py',
+   'unit_tests/test_speechdispatcherfactory.py',
+   'unit_tests/test_speechserver.py',
++  'unit_tests/test_spiel.py',
+   'unit_tests/test_spellcheck_presenter.py',
+   'unit_tests/test_structural_navigator.py',
+   'unit_tests/test_system_information_presenter.py',
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+new file mode 100644
+index 000000000..997e45b6b
+--- /dev/null
++++ b/tests/unit_tests/test_spiel.py
+@@ -0,0 +1,158 @@
++# Orca
++#
++# Copyright 2026 James Reilly
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++# pylint: disable=protected-access,import-outside-toplevel
++
++"""Tests the Spiel backend against a recording stand-in for libspiel."""
++
++from __future__ import annotations
++
++import enum
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import Mock
++
++import pytest
++
++
++class VoiceFeature(enum.IntFlag):
++    """The subset of Spiel.VoiceFeature the backend uses."""
++
++    NONE = 0
++    EVENTS_WORD = 1 << 0
++    EVENTS_SENTENCE = 1 << 1
++    EVENTS_RANGE = 1 << 2
++    EVENTS_SSML_MARK = 1 << 3
++    SSML_SAY_AS_CHARACTERS = 1 << 7
++    SSML_SAY_AS_CHARACTERS_GLYPHS = 1 << 8
++    SSML_PROSODY = 1 << 16
++
++
++ESPEAK_FEATURES = (
++    VoiceFeature.EVENTS_WORD
++    | VoiceFeature.EVENTS_SENTENCE
++    | VoiceFeature.SSML_SAY_AS_CHARACTERS
++    | VoiceFeature.SSML_SAY_AS_CHARACTERS_GLYPHS
++    | VoiceFeature.SSML_PROSODY
++)
++
++
++class Utterance:
++    """Records the properties the backend gives an utterance."""
++
++    def __init__(self, **kwargs: Any) -> None:
++        self.kwargs = kwargs
++        self.props = SimpleNamespace(**kwargs)
++
++
++def make_voice(
++    name: str = "Adam",
++    languages: tuple[str, ...] = ("en", "en-gb", "en-us", "fr"),
++    features: int = ESPEAK_FEATURES,
++) -> Any:
++    """Returns a stand-in for a Spiel.Voice."""
++
++    return SimpleNamespace(
++        props=SimpleNamespace(
++            name=name,
++            identifier=name.lower(),
++            languages=list(languages),
++            features=features,
++        ),
++    )
++
++
++@pytest.fixture
++def spiel_server(test_context, monkeypatch):
++    """Returns a Spiel server whose speaker records what it is asked to speak."""
++
++    i18n = Mock()
++    i18n._ = lambda value: value
++    i18n.C_ = lambda _context, value: value
++    i18n.ngettext = lambda singular, plural, count: singular if count == 1 else plural
++    test_context.patch_module("orca.orca_i18n", i18n)
++    from orca import speechserver, spiel
++
++    fake_spiel = SimpleNamespace(VoiceFeature=VoiceFeature, Utterance=Utterance)
++    monkeypatch.setattr(spiel, "Spiel", fake_spiel, raising=False)
++    monkeypatch.setattr(spiel, "_SPIEL_AVAILABLE", True)
++
++    server = spiel.SpeechServer.__new__(spiel.SpeechServer)
++    speechserver.SpeechServer.__init__(server, "org.example.Speech.Provider")
++    server._speaker = Mock()
++    server._provider = SimpleNamespace(
++        props=SimpleNamespace(
++            name="Example",
++            well_known_name="org.example.Speech.Provider",
++            voices=[make_voice(), make_voice("Bob", ("de", "de-ch"))],
++        ),
++    )
++    server._current_voice = None
++    server._current_voice_profiles = ()
++    server._voices_id = None
++    server._default_voice_name = "Example default voice"
++    monkeypatch.setattr(server, "_debug_spiel_values", lambda *_args: None)
++    return server
++
++
++def spoken(server) -> list[Any]:
++    """Returns the utterances given to the speaker, oldest first."""
++
++    return [call.args[0] for call in server._speaker.speak.call_args_list]
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("lang", "dialect", "expected"),
++    [
++        ("en", "us", "en-us"),
++        ("en", "GB", "en-gb"),
++        ("en", "", "en"),
++        ("en", "au", "en"),
++        ("fr", "ca", "fr"),
++        ("de", "", "de"),
++        ("it", "", ""),
++    ],
++)
++def test_utterance_language_matches_family(spiel_server, lang, dialect, expected):
++    """The provider is told the language to speak, like Speech Dispatcher's set_language()."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import VoiceFamily
++
++    family = VoiceFamily(
++        {VoiceFamily.NAME: "Adam", VoiceFamily.LANG: lang, VoiceFamily.DIALECT: dialect}
++    )
++    spiel_server.speak("Hello world", ACSS({ACSS.FAMILY: family}))
++    assert spoken(spiel_server)[-1].props.language == expected
++
++
++@pytest.mark.unit
++def test_utterance_language_uses_dialect_only_voice(spiel_server):
++    """A voice with only dialects of the language still gets one of them."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import VoiceFamily
++
++    spiel_server._provider.props.voices = [make_voice("Carla", ("pt-br", "pt-pt"))]
++    family = VoiceFamily(
++        {VoiceFamily.NAME: "Carla", VoiceFamily.LANG: "pt", VoiceFamily.DIALECT: ""}
++    )
++    spiel_server.speak("Olá mundo", ACSS({ACSS.FAMILY: family}))
++    assert spoken(spiel_server)[-1].props.language == "pt-br"
+-- 
+2.43.0
+

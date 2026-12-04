@@ -1,0 +1,285 @@
+From cbd7172cfc320bc2c9977dab8525f46ab5ce2910 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:01:53 +0000
+Subject: [PATCH 07/12] Spiel: Support the capitalization styles
+
+With Speech Dispatcher, the capitalization style is applied with
+set_cap_let_recogn(): "icon" is set for everything spoken, and makes the
+synthesizer play a sound before capital letters; "spell" is set only
+while speaking a single character, and makes the synthesizer say
+"capital" before it; and for "none", the character is lowercased so that
+the synthesizer adds nothing. The Spiel backend ignored the style.
+
+Spiel has no equivalent setting, so implement the styles in the backend:
+for "none", lowercase the character, as speechdispatcherfactory.py does;
+for "spell", say a new translatable "capital %s" around the letter, which
+is still spoken by name; and for "icon", play a short tone through Orca's
+sound player before the letter. As with Speech Dispatcher, the icon also
+applies to single capital letters given to speak() and speak_key_event().
+The uppercase voice continues to apply for every style.
+
+Also escape the character given to say-as, so that "<" and "&" do not
+result in malformed SSML.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/messages.py           |  7 ++++
+ src/orca/spiel.py              | 76 +++++++++++++++++++++++++++++-----
+ tests/unit_tests/test_spiel.py | 73 ++++++++++++++++++++++++++++++++
+ 3 files changed, 146 insertions(+), 10 deletions(-)
+
+diff --git a/src/orca/messages.py b/src/orca/messages.py
+index b92a38328..a05f01488 100644
+--- a/src/orca/messages.py
++++ b/src/orca/messages.py
+@@ -89,6 +89,13 @@ BYPASS_MODE_ENABLED = _("Orca command keys off.")
+ # being toggled back on.
+ BYPASS_MODE_DISABLED = _("Orca command keys on.")
+ 
++# Translators: When the capitalization style is "spell", a capital letter is
++# presented by saying the word 'capital' along with the letter, e.g. "capital A".
++# Speech Dispatcher's synthesizers usually do this themselves; this string is used
++# for speech systems which do not. %s is replaced with the letter, which the
++# synthesizer speaks by its name.
++CAPITAL_LETTER = C_("capitalization style", "capital %s")
++
+ # Translators: Orca uses Speech Dispatcher to present content to users via
+ # text-to-speech. Speech Dispatcher has a feature to control how capital
+ # letters are presented: Do nothing at all, say the word 'capital' prior to
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index cb12c93ea..b247b32b1 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -31,6 +31,7 @@ from __future__ import annotations
+ import time
+ from enum import Enum
+ from typing import TYPE_CHECKING, Any, ClassVar
++from xml.sax.saxutils import escape as xml_escape
+ 
+ import gi
+ 
+@@ -42,7 +43,7 @@ try:
+ except Exception:
+     _SPIEL_AVAILABLE = False
+ 
+-from . import debug, guilabels, speechserver, systemd
++from . import debug, guilabels, messages, sound, speechserver, systemd
+ from .acss import ACSS
+ from .speechserver import CapitalizationStyle, PunctuationStyle, VoiceFamily
+ from .ssml import SSML
+@@ -271,6 +272,11 @@ class SpeechServer(speechserver.SpeechServer):
+ 
+     DEFAULT_SPEAKER: Any = None
+ 
++    # A short click, like eSpeak's capitals sound which Speech Dispatcher's "icon" uses.
++    _CAPITALIZATION_ICON_DURATION: ClassVar[float] = 0.03
++    _CAPITALIZATION_ICON_FREQUENCY: ClassVar[int] = 1600
++    _CAPITALIZATION_ICON_VOLUME: ClassVar[float] = 0.5
++
+     @staticmethod
+     def get_factory_name() -> str:
+         return guilabels.SPIEL
+@@ -344,6 +350,7 @@ class SpeechServer(speechserver.SpeechServer):
+         self._voices_id: int | None = None
+         self._default_voice_name: str = ""
+         self._current_voice: Any = None
++        self._current_capitalization_style: str = CapitalizationStyle.NONE.value
+         if not _SPIEL_AVAILABLE:
+             msg = "ERROR: Spiel is not available"
+             debug.print_message(debug.LEVEL_WARNING, msg, True)
+@@ -657,26 +664,74 @@ class SpeechServer(speechserver.SpeechServer):
+         if not acss:
+             acss = ACSS(self._default_voice)
+ 
+-        voice = self._get_voice(acss.get(ACSS.FAMILY, VoiceFamily(None)))
++        family = acss.get(ACSS.FAMILY, self._default_voice.get(ACSS.FAMILY, VoiceFamily(None)))
++        voice = self._get_voice(family)
+         if voice is None:
+             debug.print_message(debug.LEVEL_WARNING, "No available voices", True)
+             return
+ 
++        # As Speech Dispatcher does, don't let the synthesizer present capitalization of
++        # its own when the style is none. The uppercase voice still applies.
++        if cap_style == CapitalizationStyle.NONE:
++            character = character.lower()
++        elif cap_style == CapitalizationStyle.ICON:
++            self._play_capitalization_icon(acss)
++
+         features = voice.props.features
++        escaped = _SSMLBuilder._ESCAPES.get(character, character)
+         if features & Spiel.VoiceFeature.SSML_SAY_AS_CHARACTERS_GLYPHS:
+-            text = (
+-                "<speak>"
+-                f'<say-as interpret-as="characters" format="glyphs">{character}</say-as>'
+-                "</speak>"
+-            )
++            text = f'<say-as interpret-as="characters" format="glyphs">{escaped}</say-as>'
+         elif features & Spiel.VoiceFeature.SSML_SAY_AS_CHARACTERS:
+-            text = f'<speak><say-as interpret-as="characters">{character}</say-as></speak>'
++            text = f'<say-as interpret-as="characters">{escaped}</say-as>'
++        else:
++            text = ""
++
++        if cap_style == CapitalizationStyle.SPELL:
++            # Speech Dispatcher asks the synthesizer to say "capital"; Spiel has no such
++            # setting, so we say it ourselves.
++            before, _, after = messages.CAPITAL_LETTER.partition("%s")
++            if text:
++                text = f"<speak>{xml_escape(before)}{text}{xml_escape(after)}</speak>"
++            else:
++                text = messages.CAPITAL_LETTER % character
++        elif text:
++            text = f"<speak>{text}</speak>"
+         else:
+             text = character
+ 
+         utterance = self._create_utterance(text, acss)
+         self._speak_utterance(utterance, acss)
+ 
++    def _play_capitalization_icon(self, acss: ACSS) -> None:
++        """Plays a short tone before a capital letter, as Speech Dispatcher's "icon" does."""
++
++        gain = acss.get(ACSS.GAIN, self._default_voice.get(ACSS.GAIN, 10.0))
++        volume = self._CAPITALIZATION_ICON_VOLUME * max(0.0, min(1.0, gain / 10.0))
++        tone = sound.Tone(
++            self._CAPITALIZATION_ICON_DURATION,
++            self._CAPITALIZATION_ICON_FREQUENCY,
++            volume,
++        )
++        sound.get_player().play(tone, interrupt=True)
++
++    def _get_capitalization_style_for(self, character: str) -> CapitalizationStyle | None:
++        """Returns the style applied to character when it is not spoken as a character."""
++
++        # Speech Dispatcher applies the icon style to everything it speaks, but the spell
++        # style only to characters, which is done via speak_character().
++        if (
++            character.isupper()
++            and character.isalpha()
++            and self._current_capitalization_style == CapitalizationStyle.ICON.value
++        ):
++            return CapitalizationStyle.ICON
++        return None
++
++    def update_capitalization_style(self, style: str) -> None:
++        """Updates the capitalization style used by the speech server."""
++
++        self._current_capitalization_style = style
++
+     def speak_key_event(self, event: input_event.KeyboardEvent, acss: ACSS | None = None) -> None:
+         """Speaks event."""
+ 
+@@ -687,7 +742,8 @@ class SpeechServer(speechserver.SpeechServer):
+             tokens = ["SPIEL: Speaking '", event_string, "' as key"]
+             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+             self._apply_acss(acss)
+-            self.speak_character(event_string, acss)
++            cap_style = self._get_capitalization_style_for(event_string)
++            self.speak_character(event_string, acss, cap_style)
+         else:
+             tokens = ["SPIEL: Speaking '", event_string, "' as string"]
+             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+@@ -704,7 +760,7 @@ class SpeechServer(speechserver.SpeechServer):
+             tokens = ["SPIEL: Speaking '", text, "' as char"]
+             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+             self._apply_acss(acss)
+-            self.speak_character(text, acss)
++            self.speak_character(text, acss, self._get_capitalization_style_for(text))
+         else:
+             tokens = ["SPIEL: Speaking '", text, "' as string"]
+             debug.print_tokens(debug.LEVEL_INFO, tokens, True)
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index c14cb7b28..6a7ea8b7d 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -114,8 +114,10 @@ def spiel_module(test_context, monkeypatch):
+     i18n.C_ = lambda _context, value: value
+     i18n.ngettext = lambda singular, plural, count: singular if count == 1 else plural
+     test_context.patch_module("orca.orca_i18n", i18n)
++    test_context.patch_module("orca.orca_platform", Mock(version="test", revision=""))
+     from orca import spiel
+ 
++    monkeypatch.setattr(spiel.sound, "get_player", Mock())
+     fake_spiel = SimpleNamespace(VoiceFeature=VoiceFeature, Utterance=Utterance)
+     monkeypatch.setattr(spiel, "Spiel", fake_spiel, raising=False)
+     monkeypatch.setattr(spiel, "_SPIEL_AVAILABLE", True)
+@@ -444,3 +446,74 @@ def test_punctuation_keeps_say_all_offsets(spiel_server):
+     start = utterance.props.text.index("now")
+     spiel_server._speaker.emit("word-started", utterance, start, start + 3)
+     assert reports == [(SayAllContext.PROGRESS, 58, 61)]
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("cap_style", "expected", "icon"),
++    [
++        # Speech Dispatcher lowercases the character so the synthesizer adds nothing.
++        ("none", "<speak>" + name("a").strip() + "</speak>", False),
++        # Speech Dispatcher has the synthesizer say "capital" for this character only.
++        ("spell", "<speak>capital " + name("A").strip() + "</speak>", False),
++        # Speech Dispatcher's icon is a sound before the letter.
++        ("icon", "<speak>" + name("A").strip() + "</speak>", True),
++        (None, "<speak>" + name("A").strip() + "</speak>", False),
++    ],
++)
++def test_capitalization_style_for_characters(spiel_server, cap_style, expected, icon):
++    """Each capitalization style presents a capital letter as Speech Dispatcher does."""
++
++    from orca import sound
++    from orca.acss import ACSS
++    from orca.speechserver import CapitalizationStyle
++
++    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.SSML_SAY_AS_CHARACTERS)]
++    style = CapitalizationStyle(cap_style) if cap_style else None
++    spiel_server.speak_character("A", ACSS({}), style)
++    assert spoken(spiel_server)[-1].props.text == expected
++    assert sound.get_player.return_value.play.called == icon
++
++
++@pytest.mark.unit
++def test_capitalization_spell_without_say_as(spiel_server):
++    """Voices without say-as support are given the plain words."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import CapitalizationStyle
++
++    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
++    spiel_server.speak_character("B", ACSS({}), CapitalizationStyle.SPELL)
++    assert spoken(spiel_server)[-1].props.text == "capital B"
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize("method", ["speak", "speak_key_event"])
++@pytest.mark.parametrize(("style", "icon"), [("icon", True), ("spell", False), ("none", False)])
++def test_capitalization_icon_applies_to_every_capital(spiel_server, method, style, icon):
++    """Like Speech Dispatcher's global setting, only the icon style applies outside characters."""
++
++    from orca import sound
++
++    spiel_server.update_capitalization_style(style)
++    argument: Any = "Q"
++    if method == "speak_key_event":
++        argument = Mock()
++        argument.get_key_name.return_value = "Q"
++        argument.get_locking_state_string.return_value = ""
++    getattr(spiel_server, method)(argument)
++    assert sound.get_player.return_value.play.called == icon
++    assert "capital" not in spoken(spiel_server)[-1].props.text
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize("character", ["<", "&", ">"])
++def test_characters_are_escaped(spiel_server, character):
++    """Characters spoken by name are escaped so the SSML stays well formed."""
++
++    from orca.acss import ACSS
++
++    spiel_server.speak_character(character, ACSS({}))
++    text = spoken(spiel_server)[-1].props.text
++    escaped = {"<": "&lt;", "&": "&amp;", ">": "&gt;"}[character]
++    assert f">{escaped}</say-as>" in text
+-- 
+2.43.0
+

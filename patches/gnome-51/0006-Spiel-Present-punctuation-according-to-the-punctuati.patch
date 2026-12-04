@@ -1,0 +1,475 @@
+From 89a1d535eb6df586167ced3e9a3e4e46fee4aa05 Mon Sep 17 00:00:00 2001
+From: James Reilly <jreilly1821@gmail.com>
+Date: Fri, 4 Dec 2026 03:00:10 +0000
+Subject: [PATCH 06/12] Spiel: Present punctuation according to the punctuation
+ level
+
+With Speech Dispatcher, the punctuation level (none, some, most, all) and
+the "all" override used when presenting code are applied by Speech
+Dispatcher's symbol pre-processing: at or above a symbol's level, the
+symbol is replaced by its name; below it, the symbol is removed unless it
+is kept for prosody, e.g. "user@example.com" is read as "user example com"
+at None. The Spiel backend ignored both the level and the override, so
+whatever a provider does by default was spoken at every level.
+
+Neither Spiel nor the Speech Provider interface has a notion of a
+punctuation level, and SSML has no element for it. But SSML can ask a
+voice to speak the name of a symbol with <say-as interpret-as=
+"characters">. So do in the backend what Speech Dispatcher does on its
+server: use the level and preservation of each symbol from Speech
+Dispatcher's (NVDA's) symbols.dic, including its context-dependent rules
+for sentence and phrase endings, decimal points, negative numbers, in-word
+apostrophes, and ellipses, but get the name from the voice. That way the
+names are in the language being spoken, and Orca has no symbol names to
+translate. Symbols below their level are replaced by spaces, so this does
+not need SSML when nothing is to be named, and voices without say-as
+support still get the removals.
+
+Since the text can now change without needing markup, have the builder
+decide whether the result is SSML.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017iWXsFSjDNEVyZhiy8cdUK
+Signed-off-by: James Reilly <jreilly1821@gmail.com>
+---
+ src/orca/spiel.py              | 213 +++++++++++++++++++++++++++------
+ tests/unit_tests/test_spiel.py | 130 ++++++++++++++++++--
+ 2 files changed, 299 insertions(+), 44 deletions(-)
+
+diff --git a/src/orca/spiel.py b/src/orca/spiel.py
+index 6ae11eda6..cb12c93ea 100644
+--- a/src/orca/spiel.py
++++ b/src/orca/spiel.py
+@@ -29,7 +29,8 @@
+ from __future__ import annotations
+ 
+ import time
+-from typing import TYPE_CHECKING, Any
++from enum import Enum
++from typing import TYPE_CHECKING, Any, ClassVar
+ 
+ import gi
+ 
+@@ -43,18 +44,51 @@ except Exception:
+ 
+ from . import debug, guilabels, speechserver, systemd
+ from .acss import ACSS
+-from .speechserver import CapitalizationStyle, VoiceFamily
++from .speechserver import CapitalizationStyle, PunctuationStyle, VoiceFamily
+ from .ssml import SSML
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable, Iterator
+-    from typing import ClassVar
+ 
+     from . import input_event
+ 
+ 
++class _Preserve(Enum):
++    """When a symbol is kept in the text, for its effect on prosody."""
++
++    NEVER = 0
++    ALWAYS = 1
++    UNLESS_SPOKEN = 2
++
++
++def _symbol_table() -> dict[str, tuple[PunctuationStyle, _Preserve]]:
++    """Returns the level at which each symbol is spoken, and when the symbol is kept.
++
++    These match Speech Dispatcher's symbol pre-processing (symbols.dic, from NVDA) for the
++    ASCII and common typographic symbols. Speech Dispatcher replaces a symbol with its name
++    at the symbol's level or above; below it, the symbol is removed unless it is preserved
++    for prosody. The names come from the synthesizer, so they are not part of this table.
++    """
++
++    groups = (
++        (PunctuationStyle.ALL, _Preserve.NEVER, "!?'§！？؟"),
++        (PunctuationStyle.ALL, _Preserve.UNLESS_SPOKEN, "$£€¢¥ƒ¤"),
++        (PunctuationStyle.ALL, _Preserve.ALWAYS, ",、،…"),
++        (PunctuationStyle.MOST, _Preserve.NEVER, '";[]\\^_`{}|¦~·‚„“”‘’\u00ad●○¨¯´¸¶؛；'),
++        (PunctuationStyle.MOST, _Preserve.UNLESS_SPOKEN, ":："),
++        (PunctuationStyle.MOST, _Preserve.ALWAYS, "()-–—«»"),
++        (
++            PunctuationStyle.SOME,
++            _Preserve.NEVER,
++            "#%‰&*./@．¡¿′″‴•■▪◾□◦⇨➔➢❖♣♦◆°µ®™©←↑→↓✓✔†‡+−×⋅∕⁄÷∓±=<>",
++        ),
++        (PunctuationStyle.SOME, _Preserve.UNLESS_SPOKEN, "₹"),
++    )
++    return {symbol: (level, preserve) for level, preserve, symbols in groups for symbol in symbols}
++
++
+ class _SSMLBuilder:
+-    """Converts plain text to SSML, remembering where each character of the SSML came from.
++    """Converts plain text to what a voice should be given, remembering where it came from.
+ 
+     Providers report word, sentence, and range events as character offsets into the text
+     they were given, markup included. The source offsets let us map those back to offsets
+@@ -62,37 +96,109 @@ class _SSMLBuilder:
+     """
+ 
+     _ESCAPES: ClassVar[dict[str, str]] = {"<": "&lt;", ">": "&gt;", "&": "&amp;"}
++    _SYMBOLS: ClassVar[dict[str, tuple[PunctuationStyle, _Preserve]]] = _symbol_table()
++    _SENTENCE_FOLLOWERS: ClassVar[str] = "\"'”’)"
+ 
+-    def __init__(self, text: str, features: int, pitch_range: int = 0) -> None:
++    def __init__(
++        self,
++        text: str,
++        features: int,
++        pitch_range: int = 0,
++        punctuation: PunctuationStyle | None = None,
++    ) -> None:
+         self._text = text
+         self._features = features
+         self._pitch_range = pitch_range
+-        self._parts: list[str] = []
+-        self._sources: list[int] = []
++        self._punctuation = punctuation
++        # (string, source offset, whether the string is markup)
++        self._pieces: list[tuple[str, int, bool]] = []
+ 
+     def _supports(self, feature: Any) -> bool:
+         return bool(self._features & feature)
+ 
+-    def needs_markup(self) -> bool:
+-        """Returns True if the text must be converted to SSML for this voice."""
+-
+-        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK) or self._has_pitch_range()
+-
+     def _has_pitch_range(self) -> bool:
+         return self._pitch_range != 0 and self._supports(Spiel.VoiceFeature.SSML_PROSODY)
+ 
+-    def _append(self, string: str, source: int) -> None:
+-        self._parts.append(string)
+-        self._sources.extend([source] * len(string))
++    def _symbol_at(self, i: int) -> tuple[str, int, PunctuationStyle, _Preserve] | None:
++        """Returns the symbol at i, its length in the text, level, and preservation."""
+ 
+-    def _append_text(self, character: str, source: int) -> None:
+-        self._append(self._ESCAPES.get(character, character), source)
++        text = self._text
++        character = text[i]
++        before = text[i - 1] if i > 0 else ""
++        after = text[i + 1] if i + 1 < len(text) else ""
+ 
+-    def build(self) -> tuple[str, list[int]]:
+-        """Returns the SSML and the source offset of each of its characters.
++        # Speech Dispatcher's "complex symbols", which depend on the context.
++        if text.startswith("...", i) and before != ".":
++            length = 3
++            while text.startswith(".", i + length):
++                length += 1
++            return "…", length, PunctuationStyle.ALL, _Preserve.ALWAYS
++        if (
++            character == "."
++            and after.isdigit()
++            and (not before or before in " -" or before.isdigit())
++        ):
++            # A decimal point.
++            return None
++        if (
++            character in "-−"
++            and after
++            and (after.isdigit() or after in "$£€¥.")
++            and not (before.isalnum() or before == "_")
++        ):
++            # A negative number. Like Speech Dispatcher, leave it to the synthesizer.
++            return None
++        if character in ".!?" and before and not before.isspace() and before != character:
++            if not after or after.isspace() or after in self._SENTENCE_FOLLOWERS:
++                return character, 1, PunctuationStyle.ALL, _Preserve.ALWAYS
++        if character in ";:" and before and not before.isspace() and before != character:
++            if not after or after.isspace():
++                return character, 1, PunctuationStyle.MOST, _Preserve.ALWAYS
++        if character in "'’" and before.isalnum():
++            return character, 1, PunctuationStyle.ALL, _Preserve.UNLESS_SPOKEN
+ 
+-        The list has one extra item, the length of the text, so that the exclusive end
+-        offset of a range ending with the SSML also maps to a source offset.
++        if character not in self._SYMBOLS:
++            return None
++        level, preserve = self._SYMBOLS[character]
++        return character, 1, level, preserve
++
++    def _add_symbol(self, i: int) -> int:
++        """Adds the symbol at i, if any, and returns how many characters it took."""
++
++        assert self._punctuation is not None
++        symbol = self._symbol_at(i)
++        if symbol is None:
++            return 0
++
++        name, length, level, preserve = symbol
++        original = self._text[i : i + length]
++        spoken = self._punctuation.value <= level.value
++        if not spoken:
++            # Speech Dispatcher removes symbols it does not speak, unless they are preserved.
++            kept = preserve in (_Preserve.ALWAYS, _Preserve.UNLESS_SPOKEN)
++            self._pieces.append((original if kept else " " * length, i, False))
++            return length
++
++        if not self._supports(Spiel.VoiceFeature.SSML_SAY_AS_CHARACTERS):
++            # We cannot ask the voice for the symbol's name. Leave the symbol to the voice.
++            self._pieces.append((original, i, False))
++            return length
++
++        # The synthesizer provides the name of the symbol, in the language being spoken.
++        escaped = self._ESCAPES.get(name, name)
++        self._pieces.append((f' <say-as interpret-as="characters">{escaped}</say-as> ', i, True))
++        # eSpeak speaks a full stop after the name of a full stop as "dot".
++        if preserve == _Preserve.ALWAYS and name != ".":
++            self._pieces.append((original, i, False))
++        return length
++
++    def build(self) -> tuple[str, bool, list[int] | None]:
++        """Returns the text for the voice, whether it is SSML, and the source offsets.
++
++        The source offsets are None if the text for the voice has the same offsets as the
++        plain text. Otherwise, they have the source offset of each character, plus one
++        extra item, the length of the text, so that the exclusive end offset of a range
++        ending with the SSML also maps to a source offset.
+         """
+ 
+         text = self._text
+@@ -100,20 +206,43 @@ class _SSMLBuilder:
+         if self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK):
+             word_ends = dict(SSML.get_word_offsets(text))
+ 
+-        self._append("<speak>", 0)
++        i = 0
++        while i < len(text):
++            if i in word_ends:
++                self._pieces.append((f'<mark name="{i}:{word_ends[i]}"/>', i, True))
++            if self._punctuation is not None and (length := self._add_symbol(i)):
++                i += length
++                continue
++            self._pieces.append((text[i], i, False))
++            i += 1
++
++        if not self._has_pitch_range() and not any(markup for _, _, markup in self._pieces):
++            # Removed symbols are replaced by spaces, so the offsets are unchanged.
++            return "".join(string for string, _, _ in self._pieces), False, None
++
++        parts: list[str] = []
++        sources: list[int] = []
++
++        def append(string: str, source: int) -> None:
++            parts.append(string)
++            sources.extend([source] * len(string))
++
++        append("<speak>", 0)
+         if self._has_pitch_range():
+             # A relative change in percent, as in SSML 1.1. For eSpeak, whose default range
+             # is 50, this gives the same range Speech Dispatcher's eSpeak module sets.
+-            self._append(f'<prosody range="{self._pitch_range:+d}%">', 0)
+-        for i, character in enumerate(text):
+-            if i in word_ends:
+-                self._append(f'<mark name="{i}:{word_ends[i]}"/>', i)
+-            self._append_text(character, i)
++            append(f'<prosody range="{self._pitch_range:+d}%">', 0)
++        for string, source, markup in self._pieces:
++            if markup:
++                append(string, source)
++                continue
++            for k, character in enumerate(string):
++                append(self._ESCAPES.get(character, character), source + k)
+         if self._has_pitch_range():
+-            self._append("</prosody>", len(text))
+-        self._append("</speak>", len(text))
+-        self._sources.append(len(text))
+-        return "".join(self._parts), self._sources
++            append("</prosody>", len(text))
++        append("</speak>", len(text))
++        sources.append(len(text))
++        return "".join(parts), True, sources
+ 
+     @staticmethod
+     def to_source_range(
+@@ -243,6 +372,17 @@ class SpeechServer(speechserver.SpeechServer):
+         pitch = acss_pitch / 5.0
+         return max(0.0, min(pitch, 2.0))
+ 
++    def _get_punctuation_level(self, acss: ACSS) -> PunctuationStyle:
++        """Returns the punctuation level for acss, which code presentation may override."""
++
++        punctuation = acss.get(ACSS.PUNCTUATIONS)
++        if punctuation:
++            try:
++                return PunctuationStyle[str(punctuation).upper()]
++            except KeyError:
++                pass
++        return self._current_punctuation_level
++
+     def _get_pitch_range(self, acss_pitch_range: float) -> int:
+         # The default 5.0 (0-10.0) is mapped to no change (-100%-+100%), the same
+         # mapping Speech Dispatcher uses for its pitch range (-100-100).
+@@ -475,10 +615,13 @@ class SpeechServer(speechserver.SpeechServer):
+         is_ssml = text.startswith("<speak>") and text.endswith("</speak>")
+         offsets = None
+         if not is_ssml:
+-            builder = _SSMLBuilder(text, voice.props.features, pitch_range)
+-            if builder.needs_markup():
+-                text, offsets = builder.build()
+-                is_ssml = True
++            builder = _SSMLBuilder(
++                text,
++                voice.props.features,
++                pitch_range,
++                self._get_punctuation_level(acss),
++            )
++            text, is_ssml, offsets = builder.build()
+ 
+         utterance = Spiel.Utterance(
+             text=text,
+diff --git a/tests/unit_tests/test_spiel.py b/tests/unit_tests/test_spiel.py
+index 61ac291d8..c14cb7b28 100644
+--- a/tests/unit_tests/test_spiel.py
++++ b/tests/unit_tests/test_spiel.py
+@@ -273,18 +273,20 @@ def test_say_all_cancel_reports_interruption(spiel_server):
+ 
+ 
+ @pytest.mark.unit
+-@pytest.mark.parametrize(
+-    ("ssml_range", "expected"),
+-    [((7, 8), (0, 1)), ((9, 13), (2, 3)), ((14, 15), (4, 5)), ((14, 30), (4, 5))],
+-)
+-def test_ssml_offsets_map_back_to_text(spiel_module, ssml_range, expected):
++def test_ssml_offsets_map_back_to_text(spiel_module):
+     """Ranges in SSML, including escaped characters, map back to the plain text."""
+ 
+     spiel = spiel_module
+-    builder = spiel._SSMLBuilder("a < b", 0)
+-    ssml, offsets = builder.build()
+-    assert ssml == "<speak>a &lt; b</speak>"
+-    assert spiel._SSMLBuilder.to_source_range(offsets, *ssml_range) == expected
++    builder = spiel._SSMLBuilder("a < b", VoiceFeature.SSML_PROSODY, 100)
++    ssml, is_ssml, offsets = builder.build()
++    assert is_ssml
++    assert ssml == '<speak><prosody range="+100%">a &lt; b</prosody></speak>'
++    a, lt, b = ssml.index("a &lt;"), ssml.index("&lt;"), ssml.index("b</")
++    to_source = spiel._SSMLBuilder.to_source_range
++    assert to_source(offsets, a, a + 1) == (0, 1)
++    assert to_source(offsets, lt, lt + 4) == (2, 3)
++    assert to_source(offsets, b, b + 1) == (4, 5)
++    assert to_source(offsets, b, len(ssml) + 10) == (4, 5)
+ 
+ 
+ @pytest.mark.unit
+@@ -332,3 +334,113 @@ def test_pitch_range_keeps_say_all_offsets(spiel_server):
+     start = utterance.props.text.index("world")
+     spiel_server._speaker.emit("word-started", utterance, start, start + 5)
+     assert reports == [(SayAllContext.PROGRESS, 26, 31)]
++
++
++def name(symbol: str) -> str:
++    """Returns the markup asking the voice to speak the name of symbol."""
++
++    return f' <say-as interpret-as="characters">{symbol}</say-as> '
++
++
++def text_for_level(server, text: str, level: str, acss: dict[str, Any] | None = None) -> str:
++    """Returns what the voice is given for text at the punctuation level."""
++
++    from orca.acss import ACSS
++    from orca.speechserver import PunctuationStyle
++
++    server.update_punctuation_level(PunctuationStyle[level.upper()])
++    server.speak(text, ACSS(acss or {}))
++    result = spoken(server)[-1].props.text
++    return result.removeprefix("<speak>").removesuffix("</speak>")
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("level", "expected"),
++    [
++        # Speech Dispatcher: "user example com (or not)."
++        ("none", "user example com (or not)."),
++        # Speech Dispatcher: "user at example dot com (or not)."
++        ("some", f"user{name('@')}example{name('.')}com (or not)."),
++        # Speech Dispatcher: "user at example dot com  left paren(or not right paren)."
++        ("most", f"user{name('@')}example{name('.')}com {name('(')}(or not{name(')')})."),
++        # Speech Dispatcher: "... left paren(or not right paren) dot."
++        ("all", f"user{name('@')}example{name('.')}com {name('(')}(or not{name(')')}){name('.')}"),
++    ],
++)
++def test_punctuation_levels_match_speech_dispatcher(spiel_server, level, expected):
++    """Symbols are named at their level or above, and removed below it unless kept."""
++
++    assert text_for_level(spiel_server, "user@example.com (or not).", level) == expected
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    ("level", "expected"),
++    [
++        ("none", "Pay: $5.99   9  off; see  3"),
++        ("some", f"Pay: $5.99 {name('&amp;')} 9{name('%')} off; see {name('#')}3"),
++        (
++            "most",
++            f"Pay{name(':')}: $5.99 {name('&amp;')} 9{name('%')} off{name(';')}; see {name('#')}3",
++        ),
++        (
++            "all",
++            (
++                f"Pay{name(':')}: {name('$')}5.99 {name('&amp;')} 9{name('%')} off{name(';')}; "
++                f"see {name('#')}3"
++            ),
++        ),
++    ],
++)
++def test_punctuation_levels_with_numbers(spiel_server, level, expected):
++    """Decimal points are left alone; other symbols follow their levels."""
++
++    assert text_for_level(spiel_server, "Pay: $5.99 & 9% off; see #3", level) == expected
++
++
++@pytest.mark.unit
++def test_punctuation_in_words_and_numbers(spiel_server):
++    """In-word apostrophes are named only at All; negative numbers are left to the voice."""
++
++    assert text_for_level(spiel_server, "Don't go -5", "most") == "Don't go -5"
++    assert text_for_level(spiel_server, "Don't go -5", "all") == f"Don{name(chr(39))}t go -5"
++    assert text_for_level(spiel_server, "Wait... ok", "all") == f"Wait{name('…')}... ok"
++    assert text_for_level(spiel_server, "Wait... ok", "most") == "Wait... ok"
++
++
++@pytest.mark.unit
++def test_punctuation_override_is_scoped_to_utterance(spiel_server):
++    """Code presentation speaks all punctuation for its own utterance only."""
++
++    from orca.speechserver import PunctuationStyle
++
++    code = text_for_level(spiel_server, "x = 1", "none", {"punctuations": "all"})
++    assert code == f"x {name('=')} 1"
++    assert spiel_server._current_punctuation_level == PunctuationStyle.NONE
++    spiel_server.speak("x = 1")
++    assert spoken(spiel_server)[-1].props.text == "x   1"
++
++
++@pytest.mark.unit
++def test_punctuation_without_say_as_support(spiel_server):
++    """Without say-as, symbols are still removed below their level, but otherwise left alone."""
++
++    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
++    assert text_for_level(spiel_server, "a@b.c", "none") == "a b c"
++    assert text_for_level(spiel_server, "a@b.c", "all") == "a@b.c"
++    assert not spoken(spiel_server)[-1].props.is_ssml
++
++
++@pytest.mark.unit
++def test_punctuation_keeps_say_all_offsets(spiel_server):
++    """Word offsets after a symbol's name still map back to the plain text."""
++
++    from orca.speechserver import PunctuationStyle, SayAllContext
++
++    spiel_server.update_punctuation_level(PunctuationStyle.SOME)
++    reports = say_all(spiel_server, [("me@home now", 50)])
++    utterance = spoken(spiel_server)[0]
++    start = utterance.props.text.index("now")
++    spiel_server._speaker.emit("word-started", utterance, start, start + 3)
++    assert reports == [(SayAllContext.PROGRESS, 58, 61)]
+-- 
+2.43.0
+
