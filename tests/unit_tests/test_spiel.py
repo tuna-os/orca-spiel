@@ -143,6 +143,9 @@ def spiel_server(spiel_module, monkeypatch):
         ),
     )
     server._current_voice = None
+    server._current_language = ""
+    server._voice_index = None
+    server._current_capitalization_style = "none"
     server._current_voice_profiles = ()
     server._voices_id = None
     server._default_voice_name = "Example default voice"
@@ -591,3 +594,74 @@ def test_is_responsive_without_provider(spiel_server):
 
     spiel_server._provider = None
     assert not spiel_server.is_responsive()
+
+
+@pytest.fixture
+def piper_like_server(spiel_server):
+    """A server whose provider, like Piper, has one language per voice."""
+
+    spiel_server._provider.props.voices = [
+        make_voice("amy", ("en-us",)),
+        make_voice("alan", ("en-gb",)),
+        make_voice("thorsten", ("de-de",)),
+        make_voice("siwis", ("fr-fr",)),
+    ]
+    return spiel_server
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "lang", "dialect", "expected"),
+    [
+        ("alan", "en", "gb", "alan"),
+        # The language comes first, as with Speech Dispatcher.
+        ("alan", "de", "", "thorsten"),
+        ("Example default voice", "fr", "", "siwis"),
+        ("", "en", "gb", "alan"),
+        ("", "en", "au", "amy"),
+        # No voice speaks the language; use the named one.
+        ("thorsten", "it", "", "thorsten"),
+        ("", "it", "", "amy"),
+    ],
+)
+def test_voice_selection(piper_like_server, name, lang, dialect, expected):
+    """The voice for a family is chosen by language, then name."""
+
+    from orca.speechserver import VoiceFamily
+
+    family = VoiceFamily(
+        {VoiceFamily.NAME: name, VoiceFamily.LANG: lang, VoiceFamily.DIALECT: dialect},
+    )
+    assert piper_like_server._get_voice(family).props.name == expected
+
+
+@pytest.mark.unit
+def test_voice_family_applies_per_utterance(piper_like_server):
+    """Setting the voice does not stop voice types and language switching from applying."""
+
+    from orca.acss import ACSS
+    from orca.speechserver import VoiceFamily
+
+    server = piper_like_server
+    server.set_voice_family(VoiceFamily({VoiceFamily.NAME: "alan", VoiceFamily.LANG: "en"}))
+    german = VoiceFamily({VoiceFamily.NAME: "", VoiceFamily.LANG: "de", VoiceFamily.DIALECT: ""})
+    server.speak("Guten Tag", ACSS({ACSS.FAMILY: german}))
+    assert spoken(server)[-1].props.voice.props.name == "thorsten"
+    family = server.get_voice_family()
+    assert (family[VoiceFamily.NAME], family[VoiceFamily.LANG]) == ("thorsten", "de")
+    assert family[VoiceFamily.DIALECT] == "de"
+
+
+@pytest.mark.unit
+def test_voice_index_follows_voice_changes(piper_like_server):
+    """A change in the provider's voices is picked up."""
+
+    from orca.speechserver import VoiceFamily
+
+    server = piper_like_server
+    italian = VoiceFamily({VoiceFamily.NAME: "", VoiceFamily.LANG: "it", VoiceFamily.DIALECT: ""})
+    assert server._get_voice(italian).props.name == "amy"
+    server._provider.props.voices = [*server._provider.props.voices, make_voice("paola", ("it",))]
+    server.update_voices(server._provider.props.voices)
+    assert server._get_voice(italian).props.name == "paola"
+    assert ("paola", "it", None) in server._current_voice_profiles

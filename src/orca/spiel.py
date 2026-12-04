@@ -265,6 +265,34 @@ class _SSMLBuilder:
         return source_start, max(source_start, min(source_end, offsets[last]))
 
 
+class _VoiceIndex:
+    """The voices of a provider, by name and by language."""
+
+    def __init__(self, voices: Any) -> None:
+        self.voices = voices
+        self.by_name: dict[str, list[Any]] = {}
+        self._by_language: dict[str, list[Any]] = {}
+        for voice in voices:
+            self.by_name.setdefault(voice.props.name, []).append(voice)
+            seen: set[str] = set()
+            for language in voice.props.languages:
+                tag = language.lower().replace("_", "-")
+                # A voice for a dialect is also a voice for the language.
+                for key in (tag, "*" + tag.partition("-")[0]):
+                    if key not in seen:
+                        seen.add(key)
+                        self._by_language.setdefault(key, []).append(voice)
+
+    def for_language(self, language: str, dialect: str) -> list[Any]:
+        """Returns the voices for language-dialect, or else for language, in provider order."""
+
+        if not language:
+            return []
+        if dialect and (voices := self._by_language.get(f"{language}-{dialect}")):
+            return voices
+        return self._by_language.get(language) or self._by_language.get("*" + language, [])
+
+
 class SpeechServer(speechserver.SpeechServer):
     """Spiel speech server for Orca."""
 
@@ -272,6 +300,8 @@ class SpeechServer(speechserver.SpeechServer):
     _LOG_PREFIX: ClassVar[str] = "SPIEL"
 
     DEFAULT_SPEAKER: Any = None
+
+    _voice_index: _VoiceIndex | None = None
 
     # A short click, like eSpeak's capitals sound which Speech Dispatcher's "icon" uses.
     _CAPITALIZATION_ICON_DURATION: ClassVar[float] = 0.03
@@ -324,12 +354,15 @@ class SpeechServer(speechserver.SpeechServer):
         tokens = ["SPIEL: Updating voices for provider", self._id, ", got", len(voices), "voices"]
         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
 
-        voice_profiles: tuple[tuple[str, str, None], ...] = ()
-        for voice in voices:
-            for language in voice.props.languages:
-                voice_profiles += ((voice.props.name, language, None),)
-
-        self._current_voice_profiles = voice_profiles
+        # Providers such as eSpeak offer each of their many voices in each of their many
+        # languages, so this can be tens of thousands of profiles.
+        voice_profiles = [
+            (voice.props.name, language, None)
+            for voice in voices
+            for language in voice.props.languages
+        ]
+        self._current_voice_profiles = tuple(voice_profiles)
+        self._voice_index = None
         tokens = ["SPIEL: Updated voice profiles:", len(voice_profiles), "profiles"]
         debug.print_tokens(debug.LEVEL_INFO, tokens, True)
 
@@ -372,6 +405,8 @@ class SpeechServer(speechserver.SpeechServer):
         self._voices_id: int | None = None
         self._default_voice_name: str = ""
         self._current_voice: Any = None
+        self._voice_index = None
+        self._current_language: str = ""
         self._current_capitalization_style: str = CapitalizationStyle.NONE.value
         if not _SPIEL_AVAILABLE:
             msg = "ERROR: Spiel is not available"
@@ -461,12 +496,21 @@ class SpeechServer(speechserver.SpeechServer):
                 return language
         return same_language[0] if same_language else ""
 
+    def _get_voice_index(self, voices: Any) -> _VoiceIndex:
+        """Returns the index of voices, building it if voices changed."""
+
+        if self._voice_index is None or self._voice_index.voices is not voices:
+            self._voice_index = _VoiceIndex(voices)
+        return self._voice_index
+
     def _get_voice(self, acss_family: VoiceFamily | None) -> Any:
         """Return a Spiel voice for an ACSS family.
 
-        If an exact match is not found the fallback will prioritize
-        lang-dialect, then lang, and failing that anything available. This
-        method may return None, in the rare case no voices are available.
+        Like Speech Dispatcher, which sets the language and then the synthesis voice, the
+        language comes first: the named voice is used if it speaks the language-dialect, or
+        else the language; otherwise the first voice which does. Failing that, the named
+        voice, or any voice. This method may return None, in the rare case no voices are
+        available.
         """
         # Use voices from the current provider, not all voices from the speaker
         if self._provider is None or len(self._provider.props.voices) == 0:
@@ -477,41 +521,23 @@ class SpeechServer(speechserver.SpeechServer):
         if acss_family is None:
             acss_family = VoiceFamily(None)
         acss_name = acss_family.get(speechserver.VoiceFamily.NAME)
-        acss_lang, acss_dialect = self._get_language_and_dialect(acss_family)
-        accs_lang_dialect = f"{acss_lang}-{acss_dialect}"
+        if acss_name == self._default_voice_name:
+            acss_name = None
+        lang, dialect = self._normalized_language_and_dialect(
+            *self._get_language_and_dialect(acss_family)
+        )
 
-        # If we have a tracked voice, prioritize it over ACSS family. This allows D-Bus voice
-        # changes to take precedence.
-        if self._current_voice:
-            return self._current_voice
-
-        # If no specific voice family is requested, use first available voice.
-        voices = self._provider.props.voices
-        if not acss_name:
-            return voices[0] if voices else None
-
-        fallback = voices[0]
-        fallback_lang = None
-        for voice in voices:
-            # Prioritize the voice language, dialect and then family
-            for language in voice.props.languages:
-                [lang, _, dialect] = language.partition("-")
-                if lang == acss_lang:
-                    if fallback_lang not in [accs_lang_dialect, acss_lang]:
-                        fallback = voice
-                        fallback_lang = language
-
-                    if dialect == acss_dialect:
-                        break
-            else:
-                # next voice
-                continue
-
-            # Language and dialect are ensured, so a match here is perfect
-            if acss_name in [self._default_voice_name, voice.props.name]:
+        index = self._get_voice_index(self._provider.props.voices)
+        candidates = index.for_language(lang, dialect)
+        named = index.by_name.get(acss_name, []) if acss_name else []
+        for voice in named:
+            if not candidates or voice in candidates:
                 return voice
-
-        return fallback
+        if candidates:
+            return candidates[0]
+        if named:
+            return named[0]
+        return self._provider.props.voices[0]
 
     def _debug_spiel_values(self, prefix: str = "") -> None:
         if debug.debugLevel > debug.LEVEL_INFO:
@@ -646,15 +672,20 @@ class SpeechServer(speechserver.SpeechServer):
             )
             text, is_ssml, offsets = builder.build()
 
+        language = self._get_utterance_language(voice, family)
         utterance = Spiel.Utterance(
             text=text,
             pitch=pitch,
             rate=rate,
             volume=volume,
             voice=voice,
-            language=self._get_utterance_language(voice, family),
+            language=language,
             is_ssml=is_ssml,
         )
+        # Like Speech Dispatcher's current synthesis voice and language, this is what was
+        # last used.
+        self._current_voice = voice
+        self._current_language = language
         return utterance, offsets
 
     def _speak_utterance(self, utterance: Any, acss: ACSS) -> None:
@@ -1082,7 +1113,7 @@ class SpeechServer(speechserver.SpeechServer):
             if self._current_voice:
                 voice_name = self._current_voice.props.name
                 languages = self._current_voice.props.languages
-                language = languages[0] if languages else ""
+                language = self._current_language or (languages[0] if languages else "")
             else:
                 voice_name = self._default_voice_name or "spiel-default"
         except (AttributeError, IndexError):
