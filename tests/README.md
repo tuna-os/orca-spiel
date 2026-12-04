@@ -30,6 +30,9 @@ build of the version being tested.
 * Document viewers: Atril.
 * File managers: Caja, Dolphin, and Nautilus.
 * Notifications: `notification-daemon` and `notify-send` (from libnotify).
+* The Spiel backend: Spiel and its SpeechProvider library, including their typelibs (e.g.
+  from building with `-Dspiel=true`), GStreamer's Good Plug-ins, and `dbus-daemon`. These
+  tests are skipped without them.
 
 ## Running Tests
 
@@ -66,6 +69,8 @@ Orca's tests are grouped into the following named suites:
     * "web": all web-content tests (both Chromium and Firefox)
     * "chromium": for web content using Chrome (beta preferred) or Chromium
     * "gecko": for web content using Firefox (Nightly preferred)
+    * "spiel": the Spiel speech backend, using libspiel and a mock Speech Provider on a
+      private session bus
 
 Coverage for additional widgets and applications is in progress.
 
@@ -149,6 +154,7 @@ Look for a related test in the appropriate directory under
 * `atril/`: PDF-content tests in Atril
 * `file_manager/`: file-manager tests for Caja, Nautilus, and Dolphin
 * `web/`: web-content tests shared between Chromium and Firefox
+* `spiel/`: tests of the Spiel speech backend itself, rather than of presentation
 
 Otherwise, create a file named `test_[feature].py` in that directory,
 following similar existing tests. Suite selection determines the toolkit

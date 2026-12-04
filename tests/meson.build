@@ -131,6 +131,7 @@ orca_integration_tests = {
   'caja': ['integration_tests/file_manager/test_caja.py'],
   'dolphin': ['integration_tests/file_manager/test_dolphin.py'],
   'nautilus': ['integration_tests/file_manager/test_nautilus.py'],
+  'spiel': ['integration_tests/spiel/test_spiel_backend.py'],
   'document': [
     'integration_tests/atril/test_atril_native_navigation.py',
     'integration_tests/atril/test_atril_native_selection.py',
@@ -418,16 +419,17 @@ foreach group, test_files : orca_integration_tests
       ]
         continue
       endif
-      is_gsettings = test_name == 'test_gsettings'
+      # These run in-process, without a desktop or an Orca of their own.
+      in_process = test_name in ['test_gsettings', 'test_spiel_backend']
       test_timeout = test_timeouts.get(test_name, 120)
       test(
         test_name + suffix,
-        is_gsettings ? python : integration_wrapper,
-        args: is_gsettings ? ['-m', 'tests.integration_retry', files(test_file)] : [files(test_file)] + app_args,
+        in_process ? python : integration_wrapper,
+        args: in_process ? ['-m', 'tests.integration_retry', files(test_file)] : [files(test_file)] + app_args,
         env: test_env,
         suite: suites,
         timeout: test_timeout,
-        is_parallel: is_gsettings,
+        is_parallel: in_process,
       )
     endforeach
   endforeach
