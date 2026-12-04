@@ -285,3 +285,50 @@ def test_ssml_offsets_map_back_to_text(spiel_module, ssml_range, expected):
     ssml, offsets = builder.build()
     assert ssml == "<speak>a &lt; b</speak>"
     assert spiel._SSMLBuilder.to_source_range(offsets, *ssml_range) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("pitch_range", "expected"),
+    [
+        (5.0, "Hello world"),
+        (10.0, '<speak><prosody range="+100%">Hello world</prosody></speak>'),
+        (0.0, '<speak><prosody range="-100%">Hello world</prosody></speak>'),
+        (7.5, '<speak><prosody range="+50%">Hello world</prosody></speak>'),
+    ],
+)
+def test_pitch_range_uses_prosody(spiel_server, pitch_range, expected):
+    """Pitch range maps to the same -100..100 scale as Speech Dispatcher's set_pitch_range()."""
+
+    from orca.acss import ACSS
+
+    spiel_server.speak("Hello world", ACSS({ACSS.PITCH_RANGE: pitch_range}))
+    utterance = spoken(spiel_server)[-1]
+    assert utterance.props.text == expected
+    assert utterance.props.is_ssml == (pitch_range != 5.0)
+
+
+@pytest.mark.unit
+def test_pitch_range_needs_prosody_support(spiel_server):
+    """Voices which cannot do SSML prosody are given the plain text."""
+
+    from orca.acss import ACSS
+
+    spiel_server._provider.props.voices = [make_voice(features=VoiceFeature.EVENTS_WORD)]
+    spiel_server.speak("Hello world", ACSS({ACSS.PITCH_RANGE: 9.0}))
+    assert spoken(spiel_server)[-1].props.text == "Hello world"
+
+
+@pytest.mark.unit
+def test_pitch_range_keeps_say_all_offsets(spiel_server):
+    """Word offsets in the prosody-wrapped text still map back to the plain text."""
+
+    from orca.acss import ACSS
+    from orca.speechserver import SayAllContext
+
+    spiel_server.set_default_voice({ACSS.PITCH_RANGE: 10.0})
+    reports = say_all(spiel_server, [("Hello world", 20)])
+    utterance = spoken(spiel_server)[0]
+    start = utterance.props.text.index("world")
+    spiel_server._speaker.emit("word-started", utterance, start, start + 5)
+    assert reports == [(SayAllContext.PROGRESS, 26, 31)]

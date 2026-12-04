@@ -63,9 +63,10 @@ class _SSMLBuilder:
 
     _ESCAPES: ClassVar[dict[str, str]] = {"<": "&lt;", ">": "&gt;", "&": "&amp;"}
 
-    def __init__(self, text: str, features: int) -> None:
+    def __init__(self, text: str, features: int, pitch_range: int = 0) -> None:
         self._text = text
         self._features = features
+        self._pitch_range = pitch_range
         self._parts: list[str] = []
         self._sources: list[int] = []
 
@@ -75,7 +76,10 @@ class _SSMLBuilder:
     def needs_markup(self) -> bool:
         """Returns True if the text must be converted to SSML for this voice."""
 
-        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK)
+        return self._supports(Spiel.VoiceFeature.EVENTS_SSML_MARK) or self._has_pitch_range()
+
+    def _has_pitch_range(self) -> bool:
+        return self._pitch_range != 0 and self._supports(Spiel.VoiceFeature.SSML_PROSODY)
 
     def _append(self, string: str, source: int) -> None:
         self._parts.append(string)
@@ -97,10 +101,16 @@ class _SSMLBuilder:
             word_ends = dict(SSML.get_word_offsets(text))
 
         self._append("<speak>", 0)
+        if self._has_pitch_range():
+            # A relative change in percent, as in SSML 1.1. For eSpeak, whose default range
+            # is 50, this gives the same range Speech Dispatcher's eSpeak module sets.
+            self._append(f'<prosody range="{self._pitch_range:+d}%">', 0)
         for i, character in enumerate(text):
             if i in word_ends:
                 self._append(f'<mark name="{i}:{word_ends[i]}"/>', i)
             self._append_text(character, i)
+        if self._has_pitch_range():
+            self._append("</prosody>", len(text))
         self._append("</speak>", len(text))
         self._sources.append(len(text))
         return "".join(self._parts), self._sources
@@ -233,6 +243,11 @@ class SpeechServer(speechserver.SpeechServer):
         pitch = acss_pitch / 5.0
         return max(0.0, min(pitch, 2.0))
 
+    def _get_pitch_range(self, acss_pitch_range: float) -> int:
+        # The default 5.0 (0-10.0) is mapped to no change (-100%-+100%), the same
+        # mapping Speech Dispatcher uses for its pitch range (-100-100).
+        return int(20 * max(0, min(10, acss_pitch_range)) - 100)
+
     def _get_volume(self, acss_volume: float) -> float:
         # The default 5.0 (0-10.0) to Spiel's 1.0 (0-2.0)
         volume = acss_volume / 10.0
@@ -336,15 +351,19 @@ class SpeechServer(speechserver.SpeechServer):
         try:
             rate_val = self._get_rate(self._current_voice_properties.get(ACSS.RATE, 50.0))
             pitch_val = self._get_pitch(self._current_voice_properties.get(ACSS.AVERAGE_PITCH, 5.0))
+            pitch_range_val = self._get_pitch_range(
+                self._current_voice_properties.get(ACSS.PITCH_RANGE, 5.0),
+            )
             volume_val = self._get_volume(self._current_voice_properties.get(ACSS.GAIN, 5.0))
             language = self._get_language(
                 self._current_voice_properties.get(ACSS.FAMILY, VoiceFamily(None)),
             )
             rate = str(rate_val)
             pitch = str(pitch_val)
+            pitch_range = f"{pitch_range_val:+d}%"
             volume = str(volume_val)
         except Exception:
-            rate = pitch = volume = language = "(exception occurred)"
+            rate = pitch = pitch_range = volume = language = "(exception occurred)"
 
         family = self._current_voice_properties.get(ACSS.FAMILY)
 
@@ -357,6 +376,8 @@ class SpeechServer(speechserver.SpeechServer):
             self._current_voice_properties.get(ACSS.RATE),
             ", pitch",
             self._current_voice_properties.get(ACSS.AVERAGE_PITCH),
+            ", pitch-range",
+            self._current_voice_properties.get(ACSS.PITCH_RANGE),
             ", volume",
             self._current_voice_properties.get(ACSS.GAIN),
             ", language",
@@ -367,6 +388,8 @@ class SpeechServer(speechserver.SpeechServer):
             rate,
             ", pitch",
             pitch,
+            ", pitch-range",
+            pitch_range,
             ", volume",
             volume,
             ", language",
@@ -439,6 +462,9 @@ class SpeechServer(speechserver.SpeechServer):
         pitch = self._get_pitch(acss.get(ACSS.AVERAGE_PITCH, default.get(ACSS.AVERAGE_PITCH, 5.0)))
         rate = self._get_rate(acss.get(ACSS.RATE, default.get(ACSS.RATE, 50)))
         volume = self._get_volume(acss.get(ACSS.GAIN, default.get(ACSS.GAIN, 5.0)))
+        pitch_range = self._get_pitch_range(
+            acss.get(ACSS.PITCH_RANGE, default.get(ACSS.PITCH_RANGE, 5.0)),
+        )
         family = acss.get(ACSS.FAMILY, default.get(ACSS.FAMILY, VoiceFamily(None)))
         voice = self._get_voice(family)
 
@@ -449,7 +475,7 @@ class SpeechServer(speechserver.SpeechServer):
         is_ssml = text.startswith("<speak>") and text.endswith("</speak>")
         offsets = None
         if not is_ssml:
-            builder = _SSMLBuilder(text, voice.props.features)
+            builder = _SSMLBuilder(text, voice.props.features, pitch_range)
             if builder.needs_markup():
                 text, offsets = builder.build()
                 is_ssml = True
