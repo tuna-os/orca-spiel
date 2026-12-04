@@ -89,6 +89,13 @@ BYPASS_MODE_ENABLED = _("Orca command keys off.")
 # being toggled back on.
 BYPASS_MODE_DISABLED = _("Orca command keys on.")
 
+# Translators: When the capitalization style is "spell", a capital letter is
+# presented by saying the word 'capital' along with the letter, e.g. "capital A".
+# Speech Dispatcher's synthesizers usually do this themselves; this string is used
+# for speech systems which do not. %s is replaced with the letter, which the
+# synthesizer speaks by its name.
+CAPITAL_LETTER = C_("capitalization style", "capital %s")
+
 # Translators: Orca uses Speech Dispatcher to present content to users via
 # text-to-speech. Speech Dispatcher has a feature to control how capital
 # letters are presented: Do nothing at all, say the word 'capital' prior to
