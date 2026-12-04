@@ -136,6 +136,12 @@ class SSML(dict[str, Any]):
         return (marked, offsets)
 
     @staticmethod
+    def get_word_offsets(text: str) -> list[tuple[int, int]]:
+        """Returns the (start, end) offsets in text of the words markup_text() would mark."""
+
+        return SSML._mark_words(text)[1]
+
+    @staticmethod
     def markup_text(text: str, features: SSMLCapabilities = SSMLCapabilities.ALL) -> str:
         """Converts plain text to SSML markup.  If features is 0, the text
         will be returned unmodified.
