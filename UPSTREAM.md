@@ -5,7 +5,17 @@ experimental Spiel speech backend (`src/orca/spiel.py`) to parity with the Speec
 Dispatcher backend (`src/orca/speechdispatcherfactory.py`).
 
 **It has not been submitted to GNOME.** Posting it to gitlab.gnome.org is the owner's
-call. Below is a description ready to paste into a merge request, followed by the
+call.
+
+**Submission status (2026-12-13, James's call):** the GNOME Orca issue is to be
+filed with the patch-06 design question front and centre, then MR 1 (patches
+01–03, build + language) opens while that discussion runs. Patch 06
+(punctuation) is **opt-in, not a default**: under the GNOME-ahead policy (ship
+what is already shipping or confirmed in GNOME; concepts go opt-in), it is
+concept-stage — Spiel has no punctuation concept, and the maintainer previously
+removed Orca's own symbol tables — so it is sequenced as its own MR (MR 6)
+alone, only after the design question is answered. The other 10 patches are
+parity with shipping Speech Dispatcher behaviour and proceed as planned. Below is a description ready to paste into a merge request, followed by the
 rationale for each commit and what Spiel itself still needs.
 
 - Upstream base: Orca `main` at `074b00109` ("Integration Tests: Fix a CI failure").
